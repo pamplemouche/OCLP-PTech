@@ -1,0 +1,103 @@
+name: Extract Golden Gate x86_64 inventory
+
+# Inventaire du code x86_64 restant dans macOS 27 Golden Gate.
+#
+# Le gros du code Intel vit dans le cryptex Rosetta de l'IPSW
+# UniversalMac (dyld_shared_cache_x86_64 + sous-caches, DMG non
+# chiffré), pas dans des dossiers de frameworks copiables : sur disque
+# les .framework sont des coquilles, le code est dans le cache.
+# Voir docs/golden-gate/code-x64-macos27.md.
+#
+# Ce workflow ne publie QUE le rapport d'inventaire (texte).
+# Aucun binaire Apple n'est commité ni uploadé : les pièces Apple sont
+# téléchargées depuis Apple sur le runner, inventoriées, puis jetées.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipsw_url:
+        description: "URL IPSW UniversalMac macOS 27 (Apple CDN)"
+        required: true
+        default: "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/UniversalMac_27.2.1_26B131_Restore.ipsw"
+      build_label:
+        description: "Étiquette du build inventorié"
+        required: true
+        default: "27.2.1-26B131"
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    runs-on: macos-14
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: État du runner
+        run: |
+          sw_vers
+          df -h
+          python3 --version
+
+      - name: Tests de l'outil d'inventaire
+        run: |
+          cd tools/golden-gate
+          python3 -m unittest test_inventory_x64 -v
+
+      - name: Installer ipsw (blacktop)
+        run: |
+          brew install blacktop/tap/ipsw
+          ipsw version || ipsw --version || true
+          ipsw extract --help | head -60
+
+      - name: Infos IPSW (remote, sans télécharger les 25 Go)
+        run: |
+          mkdir -p report extracted
+          ipsw info --remote "${{ inputs.ipsw_url }}" | tee report/ipsw-info.txt || true
+
+      - name: Extraire le dyld shared cache x86_64 (cryptex Rosetta)
+        run: |
+          set -x
+          ipsw extract --remote --dyld --dyld-arch x86_64 \
+            --output extracted "${{ inputs.ipsw_url }}" \
+            2>&1 | tee report/ipsw-extract.log
+          echo "--- Fichiers extraits ---"
+          find extracted -type f -exec ls -lh {} \; | tee report/extracted-files.txt
+          df -h
+
+      - name: Inventaire Mach-O / caches
+        run: |
+          python3 tools/golden-gate/inventory_x64.py \
+            --hash --dsc \
+            --json report/inventory.json \
+            --markdown report/inventory.md \
+            extracted
+          cat report/inventory.md
+
+      - name: Inventaire du contenu du cache dyld (si l'outil est présent)
+        run: |
+          if [ -f tools/golden-gate/dsc_inventory.py ]; then
+            CACHE=$(find extracted -name 'dyld_shared_cache_x86_64' | head -n 1)
+            if [ -n "$CACHE" ]; then
+              python3 tools/golden-gate/dsc_inventory.py \
+                --json report/dsc-inventory.json \
+                --markdown report/dsc-inventory.md \
+                "$CACHE" || echo "dsc_inventory a échoué, voir log"
+              cat report/dsc-inventory.md || true
+            else
+              echo "Cache x86_64 introuvable dans extracted/"
+              find extracted -type f | head -50
+            fi
+          else
+            echo "dsc_inventory.py absent, étape sautée"
+          fi
+
+      - name: Publier le rapport (texte uniquement)
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-gate-x64-inventory-${{ inputs.build_label }}
+          path: report/
+          if-no-files-found: error
+          retention-days: 30
