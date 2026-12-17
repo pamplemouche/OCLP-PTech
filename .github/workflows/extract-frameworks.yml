@@ -72,7 +72,7 @@ jobs:
           python3 tools/golden-gate/inventory_x64.py \
             --hash --dsc \
             --json report/inventory.json \
-            --markdown report/inventory.md \
+            --md report/inventory.md \
             extracted
           cat report/inventory.md
 
@@ -83,7 +83,7 @@ jobs:
             if [ -n "$CACHE" ]; then
               python3 tools/golden-gate/dsc_inventory.py \
                 --json report/dsc-inventory.json \
-                --markdown report/dsc-inventory.md \
+                --md report/dsc-inventory.md \
                 "$CACHE" || echo "dsc_inventory a échoué, voir log"
               cat report/dsc-inventory.md || true
             else
