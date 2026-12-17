@@ -26,6 +26,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import struct
 import sys
 from collections import Counter
@@ -355,7 +356,12 @@ def build_inventory(
                     entry["sha256"] = sha256_streaming(path)
                 except OSError as exc:
                     errors.append({"path": str(path), "error": str(exc)})
-            if parse_dsc:
+            if parse_dsc and re.fullmatch(
+                r"dyld_shared_cache_[A-Za-z0-9_]+", path.name
+            ):
+                # Cache principal uniquement : les sous-caches (.01, .02…)
+                # sont suivis par dsc_inventory depuis le principal, les
+                # parser aussi comme racines multiplierait les images.
                 try:
                     entry["dsc"] = _dsc_summary(path, focus)
                     stats["dsc_images"] += entry["dsc"][
