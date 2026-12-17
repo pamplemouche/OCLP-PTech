@@ -1,0 +1,22 @@
+{
+ "format": 1,
+ "note": "Pins exacts des d\u00e9pendances Golden Gate. Pas de vrais submodules git : le connecteur GitHub utilis\u00e9 pour pousser ne cr\u00e9e pas de gitlinks. golden/bootstrap.py clone/fetch ces repos aux commits exacts dans golden/vendor/ (ignor\u00e9 par git) et refuse tout \u00e9cart. Conversion en submodules plus tard : git submodule add <url> golden/vendor/<name> puis git -C golden/vendor/<name> checkout <pin>, en gardant ce fichier comme source de v\u00e9rit\u00e9 des pins.",
+ "pins": [
+  {
+   "commit": "63b057bdd84307c0dba9582d0945977cafe4d1f2",
+   "license": "MIT",
+   "name": "hao",
+   "repo": "lythka/hao",
+   "role": "Moteur Golden Gate : image macOS 27 en couches, recettes syst\u00e8me/EFI, packs mat\u00e9riel, builder EFI. Jamais \u00e9dit\u00e9 dans vendor/ ; les adaptations PTech vivent dans golden/targets|profiles|packs et sont inject\u00e9es au build.",
+   "url": "https://github.com/lythka/hao.git"
+  },
+  {
+   "commit": "273ba980b82912a52013d152a79e675662eb261e",
+   "license": "MIT",
+   "name": "hao-runtime",
+   "repo": "lythka/hao-runtime",
+   "role": "Traducteur binaire ARM64/arm64e -> x86_64 (JIT, interpr\u00e9teur, cache AOT, loader Mach-O). Pin = celui \u00e9pingl\u00e9 par hao (row hao_runtime, 273ba98), PAS le HEAD de hao-runtime : les tables d'interface sont g\u00e9n\u00e9r\u00e9es pour un build macOS et un runtime donn\u00e9s.",
+   "url": "https://github.com/lythka/hao-runtime.git"
+  }
+ ]
+}

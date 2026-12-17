@@ -1,0 +1,12 @@
+# Dépendances épinglées clonées par bootstrap.py (voir pins.json).
+# Jamais commitées : ce sont des checkouts de repos tiers aux pins exacts.
+vendor/
+
+# Téléchargements d'inputs Apple/tiers vérifiés par sha256 (voir inputs.json).
+# Jamais commités, jamais hébergés, jamais en artifact.
+inputs-cache/
+*.ipsw
+*.pkg
+*.dmg
+*.aea
+dyld_shared_cache_*

@@ -1,0 +1,85 @@
+{
+ "format": 1,
+ "note": "Rows d'inputs Golden Gate : URL d'origine + sha256 + taille. T\u00e9l\u00e9chargement par l'utilisateur/CI depuis le serveur d'origine, v\u00e9rification sha256 avant tout usage, rien n'est h\u00e9berg\u00e9 par PTech. Valeurs relev\u00e9es le 2026-12-17 dans docs/inputs.md et release/release-classes.json de hao @ 63b057b. On reste sur macOS 27.2.1/26B131 (tables d'interface hao-runtime), pas 27.3. Le KDK utile est celui de Tahoe, pas de Golden Gate.",
+ "rows": [
+  {
+   "file": "UniversalMac_27.2.1_26B131_Restore.ipsw",
+   "id": "ipsw_27_0",
+   "kind": "apple-binary",
+   "note": "System/Data + kernel x86_64 27 + cryptex Rosetta (cache dyld x86_64). Jamais commit\u00e9 ni en artifact.",
+   "sha256": "233e85a09887579d47d0b195e7db72be7f204261059c6946f719acf6b300814f",
+   "size": 25595954706,
+   "url": "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/UniversalMac_27.2.1_26B131_Restore.ipsw"
+  },
+  {
+   "file": "InstallAssistant.pkg",
+   "id": "installer",
+   "kind": "apple-binary",
+   "note": "Installeur Tahoe donneur 26.7.3 (25G342), produit 142-54128 : kexts/drivers/boot Intel, WindowServer, Finder/apps.",
+   "sha256": "3d9551b7a18c1fa2f86e7002a132ec3db34d7915fa842cb1e890480b51be4ef3",
+   "size": 18388869343,
+   "url": "https://swcdn.apple.com/content/downloads/02/21/142-54128-A_OWMUBNYT6S/xlorkwl2msc8dgn34ayr8dk2jm8xka68z3/InstallAssistant.pkg"
+  },
+  {
+   "file": "Kernel_Debug_Kit_26.7.3_build_25G342.dmg",
+   "id": "kdk",
+   "kind": "apple-binary",
+   "sha256": "219f27c7e039b6ab3426496e0d5852d55a31d00b3d3984d855cba04377c5dba0",
+   "size": null,
+   "size_note": "Taille non relev\u00e9e dans la row hao au 2026-12-17.",
+   "url": null,
+   "url_note": "Pas d'URL directe publique stable : miroir dortania/KdkSupportPkg 25G342 ou Apple Developer downloads. \u00c0 r\u00e9soudre au build, sha256 ci-dessous fait foi."
+  },
+  {
+   "file": "Universal-Binaries.dmg",
+   "id": "oclp_support",
+   "kind": "third-party-binary",
+   "sha256": "1c290781bc726759ff37a110ffcb7182a6c6fd3d8ebce112d134d482c8de52a3",
+   "size": null,
+   "size_note": "PatcherSupportPkg 2.0.5, celui \u00e9pingl\u00e9 par hao (ind\u00e9pendant du PatcherSupportPkg d'OCLP-PTech). Taille non relev\u00e9e au 2026-12-17.",
+   "url": "https://github.com/dortania/PatcherSupportPkg/releases/download/2.0.5/Universal-Binaries.dmg"
+  },
+  {
+   "file": "OpenCore-1.0.5-RELEASE.zip",
+   "id": "opencore",
+   "kind": "third-party-binary",
+   "sha256": "2608743afe81001114a85b6fba6555edbc43813b82538e1f70220aeb0662d8be",
+   "size": null,
+   "size_note": "Taille non relev\u00e9e au 2026-12-17.",
+   "url": "https://github.com/acidanthera/OpenCorePkg/releases/tag/1.0.5",
+   "url_note": "Page de release 1.0.5 ; l'asset exact (RELEASE, DEBUG en option diagnostic) est r\u00e9solu au build.",
+   "variants": [
+    {
+     "name": "RELEASE",
+     "sha256": "2608743afe81001114a85b6fba6555edbc43813b82538e1f70220aeb0662d8be"
+    },
+    {
+     "name": "DEBUG",
+     "sha256": "db0720000455502b34ad5a0fc53114f7cd6d388bc6af7636e8a530276a6bf0a1"
+    }
+   ]
+  },
+  {
+   "file": null,
+   "id": "hao_runtime",
+   "kind": "local-build",
+   "sha256": null,
+   "sha256_note": "Row r\u00e9pertoire : manifest v\u00e9rifi\u00e9 fichier par fichier au build.",
+   "size": null,
+   "size_note": "D\u00e9pend du build.",
+   "url": null,
+   "url_note": "Payload construit depuis hao-runtime @ 273ba980b82912a52013d152a79e675662eb261e (voir pins.json), en local/CI. Pas de t\u00e9l\u00e9chargement."
+  },
+  {
+   "file": null,
+   "id": "ipsw_tool",
+   "kind": "third-party-binary",
+   "sha256": null,
+   "sha256_note": "\u00c0 reprendre de la row hao common/ au premier build CI qui l'\u00e9pingle.",
+   "size": null,
+   "size_note": "D\u00e9pend de l'asset plateforme.",
+   "url": "https://github.com/blacktop/ipsw/releases",
+   "url_note": "blacktop/ipsw 3.1.737, asset selon plateforme, r\u00e9solu au build (brew install blacktop/tap/ipsw en CI)."
+  }
+ ]
+}
