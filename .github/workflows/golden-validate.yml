@@ -1,0 +1,46 @@
+name: Golden Gate — validation cibles et inputs
+
+# Étape 2-3 du plan (docs/golden-gate/integration-hao.md §5) :
+# valider les cibles/profils/packs PTech au format hao et les rows
+# d'inputs, sans Mac et sans réseau (verify_inputs en mode offline :
+# forme des rows, URL + sha256 + taille présents, aucun hébergement
+# PTech). Le contrôle HEAD des URL Apple reste un run manuel séparé.
+#
+# Interface golden/ supposée (construite en parallèle) :
+#   golden/pins.json, golden/targets/, golden/inputs.json,
+#   golden/validate.py, golden/verify_inputs.py, golden/tests/
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "golden/**"
+      - ".github/workflows/golden-validate.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: État du runner
+        run: python3 --version
+
+      - name: Valider cibles / profils / packs
+        run: python3 golden/validate.py
+
+      - name: Vérifier les rows d'inputs (offline)
+        run: python3 golden/verify_inputs.py
+
+      - name: Tests unitaires golden
+        run: |
+          if [ -d golden/tests ]; then
+            python3 -m unittest discover -s golden/tests -v
+          else
+            echo "golden/tests absent, étape sautée"
+          fi

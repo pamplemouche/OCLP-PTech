@@ -1,0 +1,103 @@
+name: Golden Gate — compilation hao-runtime
+
+# Étape 6 du plan (docs/golden-gate/integration-hao.md §5) :
+# compiler hao-runtime au pin (273ba98, celui que hao épingle) sur
+# runner macOS, lancer ses tests unitaires, publier le payload compilé
+# + manifest sha256.
+#
+# Faits relevés :
+# - docs/inputs.md de hao @ 63b057b : `git checkout 273ba98 && make`,
+#   puis tools/hao-image-payload OUT ROOT pour assembler le payload —
+#   ROOT est la racine System 26B131 montée depuis l'IPSW : cette
+#   assemblée ne se fait PAS en CI (disque runner ~14 Go), elle aura
+#   lieu sur le Mac de Noam dans le kit. Ici : compilation + tests.
+# - Makefile hao-runtime (lu au HEAD d25585f, le pin court n'étant pas
+#   résoluble en lecture via le connecteur ; git le résoudra au
+#   bootstrap) : `make` produit build/libhaocore.a, build/libhao.dylib,
+#   build/hao, build/hao-stub, build/front/stub.o,
+#   build/libhao_codeid.a, build/libhao_swift_compat.dylib ;
+#   `make unit` = tests unitaires ; artefacts x86_64 (minos 27.0),
+#   donc exécution des tests via Rosetta sur runner arm64.
+#
+# Interface golden/ supposée : golden/bootstrap.py clone hao-runtime
+# au pin dans golden/vendor/hao-runtime.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "golden/pins.json"
+      - ".github/workflows/golden-runtime.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: État du runner
+        run: |
+          sw_vers
+          uname -m
+          df -h
+          xcodebuild -version || true
+          clang --version | head -2
+
+      - name: Bootstrap hao-runtime au pin
+        run: |
+          python3 golden/bootstrap.py
+          cd golden/vendor/hao-runtime
+          git rev-parse HEAD
+
+      - name: Compiler hao-runtime
+        run: |
+          cd golden/vendor/hao-runtime
+          make -j"$(sysctl -n hw.ncpu)"
+          ls -lh build/
+
+      - name: Rosetta disponible pour les tests x86_64 ?
+        run: |
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            echo "Rosetta OK"
+          else
+            echo "ERREUR : Rosetta absent, les tests x86_64 ne peuvent pas tourner sur ce runner"
+            exit 1
+          fi
+
+      - name: Tests unitaires hao-runtime
+        run: |
+          cd golden/vendor/hao-runtime
+          make unit
+
+      - name: Manifest sha256 du payload compilé
+        run: |
+          mkdir -p payload
+          cd golden/vendor/hao-runtime
+          for f in build/libhaocore.a build/libhao.dylib build/hao \
+                   build/hao-stub build/front/stub.o \
+                   build/libhao_codeid.a build/libhao_swift_compat.dylib; do
+            if [ -f "$f" ]; then
+              mkdir -p "$GITHUB_WORKSPACE/payload/$(dirname "$f")"
+              cp "$f" "$GITHUB_WORKSPACE/payload/$f"
+            else
+              echo "Absent (à vérifier vs pin) : $f"
+            fi
+          done
+          cd "$GITHUB_WORKSPACE/payload"
+          git -C "$GITHUB_WORKSPACE/golden/vendor/hao-runtime" rev-parse HEAD > hao-runtime-commit.txt
+          find . -type f ! -name manifest.sha256 -exec shasum -a 256 {} \; | sort -k2 > manifest.sha256
+          cat manifest.sha256
+          du -sh .
+
+      - name: Publier le payload compilé
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-runtime-payload
+          path: payload/
+          if-no-files-found: error
+          retention-days: 30

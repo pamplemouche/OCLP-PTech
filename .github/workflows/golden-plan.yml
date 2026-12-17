@@ -1,0 +1,97 @@
+name: Golden Gate — plan sec hao (mbp92)
+
+# Étape 4 du plan (docs/golden-gate/integration-hao.md §5) :
+# produire le plan sec hao pour la cible de référence MacBookPro9,2
+# depuis l'arbre PTech, et l'archiver en artifact texte. Critère :
+# même liste de rows/recettes que hao amont au même pin.
+#
+# Commandes hao relevées au pin 63b057b (release/README.md de hao) :
+#   python3.14 -I release/patches.py plan release/sets/golden-gate-26B131.txt \
+#     release/targets/mbp92.json 25G342 \
+#     --locks release/inputs/golden/26B131:release/inputs/25G342:release/inputs/common
+#   python3.14 -I release/patches.py check
+# Les scripts hôte hao exigent python3.14 (shebang #!/usr/bin/env python3.14).
+#
+# Interface golden/ supposée (construite en parallèle) :
+#   golden/bootstrap.py clone hao @ pins.json dans golden/vendor/hao
+#   golden/targets/mbp92.json (cible PTech au format hao)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "golden/**"
+      - ".github/workflows/golden-plan.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: État du runner
+        run: |
+          sw_vers
+          df -h
+          python3 --version
+
+      - name: Installer Python 3.14 (requis par les scripts hao)
+        run: |
+          brew install python@3.14
+          python3.14 --version
+
+      - name: Bootstrap hao aux pins
+        run: |
+          python3 golden/bootstrap.py
+          ls golden/vendor/hao/release
+          cat golden/pins.json
+
+      - name: Plan sec hao — cible PTech mbp92
+        run: |
+          mkdir -p report
+          cd golden/vendor/hao
+          python3.14 -I release/patches.py plan \
+            release/sets/golden-gate-26B131.txt \
+            "$GITHUB_WORKSPACE/golden/targets/mbp92.json" 25G342 \
+            --locks release/inputs/golden/26B131:release/inputs/25G342:release/inputs/common \
+            2>&1 | tee "$GITHUB_WORKSPACE/report/plan-ptech.txt"
+
+      - name: Plan sec hao — cible amont mbp92 (référence de diff)
+        run: |
+          cd golden/vendor/hao
+          python3.14 -I release/patches.py plan \
+            release/sets/golden-gate-26B131.txt \
+            release/targets/mbp92.json 25G342 \
+            --locks release/inputs/golden/26B131:release/inputs/25G342:release/inputs/common \
+            2>&1 | tee "$GITHUB_WORKSPACE/report/plan-amont.txt"
+          echo "--- Diff PTech vs amont (vide attendu hors chemins) ---"
+          diff "$GITHUB_WORKSPACE/report/plan-ptech.txt" \
+               "$GITHUB_WORKSPACE/report/plan-amont.txt" || true
+
+      - name: Vérification des recettes (patches.py check)
+        run: |
+          cd golden/vendor/hao
+          python3.14 -I release/patches.py check 2>&1 | tee "$GITHUB_WORKSPACE/report/patches-check.txt"
+
+      # TODO vérifié : `hao explain` / `hao verify` sont cités dans le
+      # plan d'intégration mais leur interface exacte au pin 63b057b
+      # n'a pas été confirmée en lecture. Étape d'inspection seulement,
+      # aucun flag inventé ; brancher la vraie commande après ce run.
+      - name: Inspection CLI hao (TODO explain/verify)
+        continue-on-error: true
+        run: |
+          ls golden/vendor/hao/tools/hao || true
+          golden/vendor/hao/tools/hao/hao --help 2>&1 | head -60 | tee report/hao-help.txt || true
+
+      - name: Publier le journal (texte uniquement)
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-plan-mbp92
+          path: report/
+          if-no-files-found: error
+          retention-days: 30

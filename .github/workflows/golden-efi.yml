@@ -1,0 +1,146 @@
+name: Golden Gate — EFI de base (mbp92)
+
+# Étape 5 du plan (docs/golden-gate/integration-hao.md §5) :
+# générer l'EFI de base de la cible de référence avec le builder hao,
+# valider config.plist, publier boot-efi.zip + base-efi.json.
+# Critère : deux runs produisent la même EFI (hash imprimé ci-dessous,
+# à comparer entre runs). Aucun binaire Apple dans l'artifact :
+# garde-fou explicite sur CoreServices/boot.efi.
+#
+# Faits relevés au pin hao 63b057b :
+# - release/stages/build-efi.py : --source --target --opencore --out
+#   --record [--site] [--reference] --revision (tous requis sauf
+#   --site/--reference). Il invoque le builder de configuration modèle
+#   d'OCLP épinglé, modèle externe, sans sonder l'hôte ; chaque *.efi
+#   généré est remplacé par celui de la release OpenCore fournie.
+# - Source OCLP épinglée par hao : dortania/OpenCore-Legacy-Patcher
+#   @ e2107e05d9ce574e9ac3fd8b223e20a2edb7ba53 (docs/inputs.md).
+# - OpenCore 1.0.5 RELEASE, sha256 relevé dans docs/inputs.md :
+#   2608743afe81001114a85b6fba6555edbc43813b82538e1f70220aeb0662d8be
+# - --site : site-packages OCLP construit par release/python-site
+#   (wheels PyPI épinglées, rows python_site_*). Les wheels vivent
+#   sous store/packages/pypi/ côté hao : leur récupération en CI
+#   n'est pas encore branchée, l'étape ci-dessous tente le make et
+#   continue sans --site si les wheels sont absentes (à confirmer au
+#   premier run : si le builder OCLP exige le site, ce run le dira).
+#
+# Interface golden/ supposée : golden/bootstrap.py clone hao aux pins
+# dans golden/vendor/hao ; golden/targets/mbp92.json cible PTech.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "golden/pins.json"
+      - "golden/targets/**"
+      - ".github/workflows/golden-efi.yml"
+
+permissions:
+  contents: read
+
+env:
+  OCLP_REVISION: e2107e05d9ce574e9ac3fd8b223e20a2edb7ba53
+  OPENCORE_VERSION: "1.0.5"
+  OPENCORE_SHA256: 2608743afe81001114a85b6fba6555edbc43813b82538e1f70220aeb0662d8be
+
+jobs:
+  efi:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: État du runner
+        run: |
+          sw_vers
+          df -h
+
+      - name: Installer Python 3.14 (requis par les scripts hao)
+        run: |
+          brew install python@3.14
+          python3.14 --version
+
+      - name: Bootstrap hao aux pins
+        run: python3 golden/bootstrap.py
+
+      - name: Récupérer la source OCLP épinglée par hao
+        run: |
+          git init oclp-src
+          cd oclp-src
+          git remote add origin https://github.com/dortania/OpenCore-Legacy-Patcher.git
+          git fetch --depth 1 origin "$OCLP_REVISION"
+          git checkout FETCH_HEAD
+          git rev-parse HEAD
+          df -h
+
+      - name: Télécharger OpenCore release et vérifier son sha256
+        run: |
+          curl -fL -o opencore.zip \
+            "https://github.com/acidanthera/OpenCorePkg/releases/download/${OPENCORE_VERSION}/OpenCore-${OPENCORE_VERSION}-RELEASE.zip"
+          echo "${OPENCORE_SHA256}  opencore.zip" | shasum -a 256 -c -
+
+      - name: Site-packages OCLP (tentative, wheels hao requises)
+        id: site
+        continue-on-error: true
+        run: |
+          cd golden/vendor/hao
+          python3.14 -I release/python-site make "$GITHUB_WORKSPACE/python-site-out"
+          ls "$GITHUB_WORKSPACE/python-site-out/site"
+
+      - name: Builder l'EFI de base mbp92
+        run: |
+          SITE_ARG=""
+          if [ -d python-site-out/site ]; then
+            SITE_ARG="--site python-site-out/site"
+          else
+            echo "Pas de site-packages : build sans --site (à confirmer)"
+          fi
+          python3.14 -I golden/vendor/hao/release/stages/build-efi.py \
+            --source oclp-src \
+            --target golden/targets/mbp92.json \
+            --opencore opencore.zip \
+            --out esp \
+            --record base-efi.json \
+            --revision "$OCLP_REVISION" \
+            $SITE_ARG
+          find esp -type f | sort
+          cat base-efi.json
+
+      - name: Garde-fou — aucun binaire Apple dans l'EFI
+        run: |
+          if find esp -path "*CoreServices/boot.efi" | grep -q .; then
+            echo "ERREUR : boot.efi Apple présent, artifact refusé"
+            exit 1
+          fi
+          echo "OK : pas de CoreServices/boot.efi (BOOTx64.efi/OpenCore.efi sont OpenCore)"
+
+      - name: Valider config.plist (ocvalidate si fourni par la release)
+        run: |
+          mkdir -p oc-unzip && unzip -q -o opencore.zip -d oc-unzip
+          OCVALIDATE=$(find oc-unzip -name "ocvalidate*" -type f | head -n 1)
+          if [ -n "$OCVALIDATE" ]; then
+            chmod +x "$OCVALIDATE"
+            "$OCVALIDATE" esp/EFI/OC/config.plist
+          else
+            echo "ocvalidate absent de la release, validation sautée"
+            plutil -lint esp/EFI/OC/config.plist
+          fi
+
+      - name: Packager boot-efi.zip et imprimer les hash (reproductibilité)
+        run: |
+          (cd esp && zip -X -q -r ../boot-efi.zip EFI)
+          ls -lh boot-efi.zip base-efi.json
+          echo "sha256 boot-efi.zip : $(shasum -a 256 boot-efi.zip | cut -d' ' -f1)"
+          echo "sha256 config.plist : $(shasum -a 256 esp/EFI/OC/config.plist | cut -d' ' -f1)"
+          df -h
+
+      - name: Publier l'EFI de base
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-efi-mbp92
+          path: |
+            boot-efi.zip
+            base-efi.json
+          if-no-files-found: error
+          retention-days: 30
