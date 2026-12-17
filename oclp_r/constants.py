@@ -253,6 +253,13 @@ class Constants:
         self.disable_mediaanalysisd: bool = False  # Set mediaanalysisd to spawn
         self.force_quad_thread:      bool = False  #  Force quad thread mode (cpus=4)
         self.allow_usb_patch:        bool = False   # Allow USB patch on macOS 26+
+        # Mode experimental macOS 27 (Golden Gate) : releve les plafonds du
+        # downloader d'installeur (catalogue 27, filtre VMM contourne),
+        # injecte ForceX86Exec avec MinKernel 26.0.0 et autorise le patchset
+        # hybride. Defaut False : aucun changement de comportement Tahoe.
+        # ATTENTION : ce mode ne rend pas macOS 27 bootable sur Intel
+        # (userspace ARM-only, voir docs Golden Gate). Preparation seulement.
+        self.golden_gate_experimental: bool = False
         self.set_alc_usage:          bool = True   #  Set AppleALC usage
         self.allow_3rd_party_drives: bool = True   #  Allow ThridPartyDrives quirk
         self.allow_nvme_fixing:      bool = True   #  Allow NVMe Kernel Space Patches

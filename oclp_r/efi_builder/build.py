@@ -63,9 +63,9 @@ class BuildOpenCore:
         dans le répertoire de thème OpenCanopy actif de l'EFI.
         """
         # 1. Recherche du fichier source dans payloads/OpenCore/
-        bg_source = self.constants.payloads_path / "OpenCore" / "Background.png"
+        bg_source = self.constants.payload_path / "OpenCore" / "Background.png"
         if not bg_source.exists():
-            bg_source = self.constants.payloads_path / "OpenCore" / "Background.icns"
+            bg_source = self.constants.payload_path / "OpenCore" / "Background.icns"
 
         if not bg_source.exists():
             logging.warning("- [PTech] Aucun fichier Background.png ou Background.icns trouvé dans payloads/OpenCore/")
@@ -106,13 +106,7 @@ class BuildOpenCore:
         self.config["Kernel"]["Quirks"]["DisableLinkeditJettison"] = True
 
         # Injection de ForceX86Exec.kext pour macOS 27 (Golden Gate)
-        if self.constants.detected_os >= os_data.golden_gate.value:
-            logging.info("- Activation de ForceX86Exec.kext (Bypass x86_64 Darwin 26)")
-            support.BuildSupport(self.model, self.constants, self.config).enable_kext(
-                "ForceX86Exec.kext",
-                "1.0.0",
-                self.constants.payloads_path / "Kexts" / "Acidanthera" / "ForceX86Exec-v1.0.0-RELEASE.zip"
-            )
+        self._inject_force_x86_exec()
 
         # macOS Sequoia support for Lilu plugins
         self.config["NVRAM"]["Add"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"]["boot-args"] += " -lilubetaall"
@@ -138,6 +132,63 @@ class BuildOpenCore:
         if self.constants.validate is False:
             logging.info(self.trans["- Adding bootmgfw.efi BlessOverride"])
             self.config["Misc"]["BlessOverride"] += ["\\EFI\\Microsoft\\Boot\\bootmgfw.efi"]
+
+
+    def _inject_force_x86_exec(self) -> None:
+        """
+        Injecte ForceX86Exec.kext dans la config OpenCore generee.
+
+        Corrige deux problemes de l'ancienne condition
+        `detected_os >= golden_gate` :
+        - elle testait l'OS HOTE : en preparant l'EFI depuis Tahoe/Sequoia
+          (le seul scenario realiste) le kext n'etait jamais injecte.
+          Desormais l'injection depend du mode experimental explicite, et
+          c'est MinKernel=26.0.0 qui decide au boot : le kext ne se charge
+          que sous Darwin 26 (macOS 27), jamais sous Tahoe ou avant.
+        - l'entree Kernel>Add n'existait pas dans le template
+          payloads/Config/config.plist : enable_kext() aurait leve
+          IndexError. On l'ajoute ici si elle est absente (le template
+          corrige la contient deja, juste apres Lilu).
+
+        AVERTISSEMENT : ForceX86Exec ne debloque PAS le boot de macOS 27.
+        Retourner 0 apres EBADARCH dans _mac_execve ne charge aucun
+        binaire et ne cree pas de slice x86_64 dans l'userspace ARM64.
+        C'est un placebo experimental, garde derriere le flag
+        golden_gate_experimental (defaut False) a des fins de test.
+        """
+        if getattr(self.constants, "golden_gate_experimental", False) is not True:
+            return
+
+        kext_zip = self.constants.payload_path / "Kexts" / "Acidanthera" / "ForceX86Exec-v1.0.0-RELEASE.zip"
+        if not kext_zip.exists():
+            logging.warning(f"- [Golden Gate] ForceX86Exec ignore : payload absent ({kext_zip})")
+            return
+
+        logging.warning("- [Golden Gate] ForceX86Exec injecte (MinKernel 26.0.0) : experimental, ne rend pas macOS 27 bootable")
+
+        # S'assurer que l'entree existe dans Kernel>Add, apres Lilu
+        # (plugin Lilu : l'ordre de chargement compte).
+        kernel_add = self.config["Kernel"]["Add"]
+        if not any(entry.get("BundlePath") == "ForceX86Exec.kext" for entry in kernel_add):
+            lilu_index = next(
+                (i for i, entry in enumerate(kernel_add) if entry.get("BundlePath") == "Lilu.kext"),
+                len(kernel_add) - 1,
+            )
+            kernel_add.insert(lilu_index + 1, {
+                "Arch":           "x86_64",
+                "BundlePath":     "ForceX86Exec.kext",
+                "Comment":        "Golden Gate experimental (placebo, voir build.py)",
+                "Enabled":        False,
+                "ExecutablePath": "Contents/MacOS/ForceX86Exec",
+                "MaxKernel":      "",
+                "MinKernel":      "26.0.0",
+                "PlistPath":      "Contents/Info.plist",
+            })
+
+        build_support = support.BuildSupport(self.model, self.constants, self.config)
+        build_support.enable_kext("ForceX86Exec.kext", "1.0.0", kext_zip)
+        # Ceinture et bretelles si le template portait un autre MinKernel.
+        build_support.get_kext_by_bundle_path("ForceX86Exec.kext")["MinKernel"] = "26.0.0"
 
 
     def _generate_base(self) -> None:

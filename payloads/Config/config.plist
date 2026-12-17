@@ -371,6 +371,24 @@
 				<key>Arch</key>
 				<string>x86_64</string>
 				<key>Comment</key>
+				<string>Golden Gate experimental (placebo, voir build.py)</string>
+				<key>Enabled</key>
+				<false/>
+				<key>MaxKernel</key>
+				<string></string>
+				<key>MinKernel</key>
+				<string>26.0.0</string>
+				<key>BundlePath</key>
+				<string>ForceX86Exec.kext</string>
+				<key>ExecutablePath</key>
+				<string>Contents/MacOS/ForceX86Exec</string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+			</dict>
+			<dict>
+				<key>Arch</key>
+				<string>x86_64</string>
+				<key>Comment</key>
 				<string>AppleHDA Patching</string>
 				<key>Enabled</key>
 				<false/>

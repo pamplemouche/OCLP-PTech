@@ -54,6 +54,7 @@ from .utilities import (
 )
 
 from .. import constants
+from ..detections import device_probe
 
 from ..volume   import generate_copy_arguments
 
@@ -570,6 +571,89 @@ class PatchSysVolume:
         return required_patches
 
 
+    def _inject_golden_gate_hybrid(self) -> None:
+        """
+        Ajoute le patchset hybride Golden Gate si, et seulement si, toutes
+        les conditions sont reunies. Sinon : log explicite et skip propre,
+        jamais d'exception ni de patch partiel.
+
+        Conditions (corrige l'ancien bloc qui ne testait que l'OS hote) :
+        1. Mode experimental explicite (golden_gate_experimental, defaut
+           False) : aucun changement de comportement pour les autres.
+        2. Volume CIBLE sous macOS 27 : lu dans le SystemVersion.plist du
+           volume monte (ProductVersion -> XNU via os_to_kernel), pas
+           l'OS de la machine qui lance le patcher.
+        3. GPU reel Ivy Bridge (HD 4000 / Capri) detecte dans le materiel :
+           les kexts du patchset sont specifiques a cette generation.
+           Materiel inconnu (custom model, probe absente) = skip.
+        4. Payloads presents sur disque, aux chemins exacts que le
+           preflight calculera. payloads/Frameworks/26_0 n'existe pas
+           dans le repo aujourd'hui : en l'etat, ce patchset se skippe
+           proprement au lieu d'echouer sur fichiers manquants.
+
+        AVERTISSEMENT : meme applique, ce patchset ne rend pas macOS 27
+        bootable. Sur disque, SkyLight/CoreGraphics de 27 sont des
+        coquilles : le code x86_64 vit dans le dyld shared cache du
+        cryptex Rosetta, pas dans des dossiers de frameworks copiables
+        (voir code-x64-macos27.md). Preparation experimentale seulement.
+        """
+        if getattr(self.constants, "golden_gate_experimental", False) is not True:
+            return
+
+        # 2. Version du volume cible monte
+        mounted_system_version = Path(self.mount_location) / "System/Library/CoreServices/SystemVersion.plist"
+        try:
+            mounted_data = plistlib.load(open(mounted_system_version, "rb"))
+            target_xnu_major = os_data.os_conversion.os_to_kernel(mounted_data["ProductVersion"])
+        except Exception as e:
+            logging.warning(f"- [Golden Gate] Patchset hybride ignore : version du volume cible illisible ({e})")
+            return
+        if target_xnu_major < os_data.os_data.golden_gate.value:
+            logging.info(f"- [Golden Gate] Patchset hybride ignore : volume cible en Darwin {target_xnu_major}, pas 26+")
+            return
+
+        # 3. GPU reel : Ivy Bridge uniquement (HD4000/Capri)
+        gpus = getattr(getattr(self.constants, "computer", None), "gpus", None)
+        if not gpus:
+            logging.warning("- [Golden Gate] Patchset hybride ignore : materiel GPU inconnu, impossible de verifier Ivy Bridge")
+            return
+        if not any(getattr(gpu, "arch", None) == device_probe.Intel.Archs.Ivy_Bridge for gpu in gpus):
+            logging.warning("- [Golden Gate] Patchset hybride ignore : aucun GPU Ivy Bridge (HD 4000) detecte")
+            return
+
+        # 4. Payloads : verifier les sources exactes du preflight
+        framework_payloads = str(self.constants.payload_path / "Frameworks" / "26_0")
+        kext_payloads = str(self.constants.payload_path / "Kexts" / "Graphics")
+        hybrid_patch = {
+            PatchType.OVERWRITE_SYSTEM_VOLUME: {
+                "/System/Library/PrivateFrameworks": {
+                    "SkyLight.framework": framework_payloads
+                },
+                "/System/Library/Frameworks": {
+                    "CoreGraphics.framework": framework_payloads
+                },
+                "/System/Library/Extensions": {
+                    "AppleIntelHD4000Graphics.kext": kext_payloads,
+                    "AppleIntelFramebufferCapri.kext": kext_payloads
+                }
+            }
+        }
+        missing = []
+        for install_directory, files in hybrid_patch[PatchType.OVERWRITE_SYSTEM_VOLUME].items():
+            for install_file, source_root in files.items():
+                source_file = Path(source_root + install_directory) / install_file
+                if not source_file.exists():
+                    missing.append(str(source_file))
+        if missing:
+            logging.warning("- [Golden Gate] Patchset hybride ignore : payloads manquants :")
+            for path in missing:
+                logging.warning(f"    {path}")
+            return
+
+        logging.warning("- [Golden Gate] Patchset hybride ajoute (experimental, ne rend pas macOS 27 bootable)")
+        self.patch_set_dictionary["Golden Gate x86_64 Hybrid"] = hybrid_patch
+
+
     # Entry Function
     def start_patch(self):
         """
@@ -581,35 +665,11 @@ class PatchSysVolume:
         patchset_obj = HardwarePatchsetDetection(self.constants)
         self.patch_set_dictionary = patchset_obj.patches
 
-        # --- INJECTION HYBRIDE GOLDEN GATE (macOS 27) ---
-        if self.constants.detected_os >= os_data.os_data.golden_gate:
-            logging.info("- macOS 27 (Golden Gate) détecté : Injection du patchset hybride x86_64")
-            
-            framework_payloads = str(self.constants.payloads_path / "Frameworks" / "26_0")
-            kext_payloads = str(self.constants.payloads_path / "Kexts" / "Graphics")
 
-            hybrid_patch = {
-                PatchType.OVERWRITE_SYSTEM_VOLUME: {
-                    "/System/Library/PrivateFrameworks": {
-                        "SkyLight.framework": framework_payloads
-                    },
-                    "/System/Library/Frameworks": {
-                        "CoreGraphics.framework": framework_payloads
-                    },
-                    "/System/Library/Extensions": {
-                        "AppleIntelHD4000Graphics.kext": kext_payloads,
-                        "AppleIntelFramebufferCapri.kext": kext_payloads
-                    }
-                }
-            }
-
-            self.patch_set_dictionary["Golden Gate x86_64 Hybrid"] = hybrid_patch
-        # --- FIN INJECTION HYBRIDE ---
-
-        if self.patch_set_dictionary == {}:
+        if self.patch_set_dictionary == {} and getattr(self.constants, "golden_gate_experimental", False) is not True:
             logging.info(self.trans["- No Root Patches required for your machine!"])
             return
-        
+
         logging.info(self.trans["- Verifying whether Root Patching possible"])
         if patchset_obj.can_patch is False:
             logging.error(self.trans["- Cannot continue with patching!!!"])
@@ -629,6 +689,14 @@ class PatchSysVolume:
             self._unmount_root_vol()
             logging.error(self.trans["- Failed sanity checks, cannot continue with patching!!!"])
             logging.error(self.trans["- Please ensure that you do not have any updates pending"])
+            return
+
+        # Patchset hybride Golden Gate : decide sur le volume cible monte,
+        # le GPU reel et la presence des payloads (skip propre sinon).
+        self._inject_golden_gate_hybrid()
+        if self.patch_set_dictionary == {}:
+            logging.info(self.trans["- No Root Patches required for your machine!"])
+            self._unmount_root_vol()
             return
 
         self._patch_root_vol()

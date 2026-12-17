@@ -49,9 +49,16 @@ class os_conversion:
             int: Major XNU version
         """
         if os.startswith("10."):
+            # 10.4 -> 8, 10.15 -> 19
             return (int(os.split(".")[1]) + 4)
-        else:
-            return (int(os.split(".")[0]) + 9)
+        major = int(os.split(".")[0])
+        if major >= 26:
+            # Rupture de numerotation : macOS 26 (Tahoe) = Darwin 25,
+            # macOS 27 (Golden Gate) = Darwin 26. Inverse de kernel_to_os()
+            # qui fait kernel + 1 a partir de tahoe.
+            return major - 1
+        # macOS 11..15 -> Darwin 20..24
+        return major + 9
 
 
     def kernel_to_os(kernel: int) -> str:

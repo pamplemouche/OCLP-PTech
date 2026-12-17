@@ -142,13 +142,21 @@ class macOSInstallerDownloadFrame(wx.Frame):
         def _fetch_installers():
             logging.info(self.trans["Fetching installer catalog: {seed_type}"].format(seed_type=sucatalog.SeedType.DeveloperSeed.name))
 
-            sucatalog_contents = sucatalog.CatalogURL(seed=sucatalog.SeedType.DeveloperSeed).url_contents
+            # Mode experimental Golden Gate : catalogue index-27-... et
+            # plafond/filtre VMM releves cote CatalogProducts. Sans le flag,
+            # comportement historique inchange (catalogue Tahoe, plafond 26).
+            golden_gate_experimental = getattr(self.constants, "golden_gate_experimental", False)
+            if golden_gate_experimental:
+                logging.warning("- Mode experimental Golden Gate actif : installeurs macOS 27 listes (non supportes sur Intel)")
+            catalog_version = sucatalog.CatalogVersion.GOLDEN_GATE if golden_gate_experimental else sucatalog.CatalogVersion.TAHOE
+
+            sucatalog_contents = sucatalog.CatalogURL(version=catalog_version, seed=sucatalog.SeedType.DeveloperSeed).url_contents
             if sucatalog_contents is None:
                 logging.error(self.trans["Failed to download Installer Catalog from Apple"])
                 return
 
-            self.available_installers        = sucatalog.CatalogProducts(sucatalog_contents).products
-            self.available_installers_latest = sucatalog.CatalogProducts(sucatalog_contents).latest_products
+            self.available_installers        = sucatalog.CatalogProducts(sucatalog_contents, golden_gate_experimental=golden_gate_experimental).products
+            self.available_installers_latest = sucatalog.CatalogProducts(sucatalog_contents, golden_gate_experimental=golden_gate_experimental).latest_products
 
 
         thread = threading.Thread(target=_fetch_installers)

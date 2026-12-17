@@ -24,15 +24,29 @@ class CatalogProducts:
         install_assistants_only       (bool): Only list InstallAssistant products
         only_vmm_install_assistants   (bool): Only list VMM-x86_64-compatible InstallAssistant products
         max_install_assistant_version (CatalogVersion): Maximum InstallAssistant version to list
+        golden_gate_experimental      (bool): Mode experimental macOS 27 (Golden Gate).
+                                               Releve le plafond a GOLDEN_GATE et desactive
+                                               le filtre VMM-x86_64 (l'installeur 27 ne
+                                               declare aucun modele VMM, boards Apple
+                                               silicon uniquement). Defaut False : le
+                                               comportement Tahoe est inchange.
     """
     def __init__(self,
                  catalog: dict,
                  install_assistants_only: bool = True,
                  only_vmm_install_assistants: bool = True,
-                 max_install_assistant_version: CatalogVersion = CatalogVersion.TAHOE
+                 max_install_assistant_version: CatalogVersion = CatalogVersion.TAHOE,
+                 golden_gate_experimental:      bool = False
                 ) -> None:
         self.catalog:             dict = catalog
         self.ia_only:             bool = install_assistants_only
+        self.golden_gate_experimental: bool = golden_gate_experimental
+        if golden_gate_experimental:
+            # L'installeur Golden Gate ne declare pas de VMM-x86_64 :
+            # sans ce contournement explicite il est filtre avant meme
+            # le controle de version. Le plafond passe a 27.99.99.
+            only_vmm_install_assistants   = False
+            max_install_assistant_version = CatalogVersion.GOLDEN_GATE
         self.vmm_only:            bool = only_vmm_install_assistants
         self.max_ia_version: packaging = packaging.version.parse(f"{max_install_assistant_version.value}.99.99")
         self.max_ia_catalog: CatalogVersion = max_install_assistant_version
