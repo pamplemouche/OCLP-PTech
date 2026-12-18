@@ -3,7 +3,7 @@
 import os, subprocess, sys
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
-ENTRIES=["OpenCore-Patcher-GUI.command","oclp_r/__main__.py","OpenCore-Patcher.py","main.py"]
+ENTRIES=["oclp_r/application_entry.py","OCLP-R-GUI.command","OpenCore-Patcher-GUI.command","oclp_r/__main__.py","main.py"]
 entry=next((ROOT/e for e in ENTRIES if (ROOT/e).exists()),None)
 if not entry: sys.exit(f"No GUI entry found among {ENTRIES}")
 # .command wrappers often exec python -m oclp_r; prefer module entry if present
