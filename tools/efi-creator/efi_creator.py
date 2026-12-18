@@ -37,6 +37,8 @@ Usage :
   (audio/réseau/GPU) et --macos ; --no-kexts pour couper,
   --disable-kext NOM (répétable, avancé) pour en retirer un.
   --kexts/--wifi/--injector gpu restent acceptés (forçage).
+  Drivers UEFI + ACPI/SSDT : décidés AUTOMATIQUEMENT aussi ;
+  --no-drivers/--disable-driver NOM, --no-acpi/--disable-ssdt NOM.
   Options EFI : --verbose, --debug, --hide-verbose,
   --show-picker/--no-picker, --picker-timeout N, --sip NIVEAU,
   --secure-boot-model MODELE, --scan-policy all|internal|external
@@ -61,7 +63,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 APP_NAME = "PTech EFI Creator"
-VERSION = "0.6.1"
+VERSION = "1.0.0"
 
 # Pièces épinglées (mêmes pins que golden/ du repo OCLP-PTech).
 OPENCORE_VERSION = "1.0.8"
@@ -323,6 +325,10 @@ class Hardware:
     # None = inconnu (détection absente/ancienne), [] = détecté : aucun.
     audio_devices: list[str] | None = None
     network_devices: list[str] | None = None
+    # ChassisTypes WMI (8/9/10/14/30/31/32 = portable) et périphériques
+    # d'entrée (clavier/souris, PS/2 ou USB) pour drivers/ACPI auto.
+    chassis_types: list[int] | None = None
+    input_devices: list[str] | None = None
     raw: dict = field(default_factory=dict)
 
     @property
@@ -350,6 +356,10 @@ class Hardware:
                                    if self.network_devices else
                                    "aucun détecté" if self.network_devices == []
                                    else "inconnu"),
+            "Entrées       : " + (", ".join(self.input_devices)
+                                   if self.input_devices else
+                                   "aucune détectée" if self.input_devices == []
+                                   else "inconnues"),
         ]
         return "\n".join(lines) + "\n"
 
@@ -365,6 +375,9 @@ $board   = Get-CimInstance Win32_BaseBoard
 $audio   = Get-CimInstance Win32_SoundDevice | ForEach-Object { $_.Name }
 $network = Get-CimInstance Win32_NetworkAdapter |
   Where-Object { $_.PhysicalAdapter } | ForEach-Object { $_.Name }
+$chassis = Get-CimInstance Win32_SystemEnclosure | Select-Object -First 1
+$keyboards = Get-CimInstance Win32_Keyboard | ForEach-Object { $_.Description }
+$mice = Get-CimInstance Win32_PointingDevice | ForEach-Object { $_.Description }
 [ordered]@{
   smbios_name    = $product.Name
   smbios_version = $product.Version
@@ -377,6 +390,8 @@ $network = Get-CimInstance Win32_NetworkAdapter |
   ram_bytes      = [int64]$system.TotalPhysicalMemory
   audio_devices  = @($audio)
   network_devices = @($network)
+  chassis_types  = @($chassis.ChassisTypes)
+  input_devices  = @($keyboards) + @($mice)
 } | ConvertTo-Json -Compress
 """
 
@@ -414,6 +429,13 @@ def parse_wmi_json(text: str) -> Hardware:
         cpu_cores=(int(data["cpu_cores"]) if data.get("cpu_cores") else None),
         audio_devices=_names("audio_devices", "audio"),
         network_devices=_names("network_devices", "network", "networks"),
+        chassis_types=([int(c) for c in data["chassis_types"]
+                        if str(c).isdigit()]
+                       if isinstance(data.get("chassis_types"), list)
+                       else [int(data["chassis_types"])]
+                       if str(data.get("chassis_types", "")).isdigit()
+                       else None),
+        input_devices=_names("input_devices", "inputs"),
         raw=data,
     )
 
@@ -874,7 +896,9 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
                  options: EfiOptions | None = None,
                  macos: dict | None = None, with_kexts: bool = True,
                  wifi: bool = False, injector: str | None = None,
-                 disabled_kexts=None) -> dict:
+                 disabled_kexts=None, with_drivers: bool = True,
+                 disabled_drivers=None, with_acpi: bool = True,
+                 disabled_ssdt=None) -> dict:
     """Télécharge les pièces épinglées et lance build-efi.py de hao.
 
     Stubs macOS-only injectés avant le builder (cause de l'échec
@@ -891,6 +915,11 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
                  if with_kexts else [])
     if injector == "none":
         decisions = [d for d in decisions if not d.injector]
+    driver_decisions = (decide_drivers(hw, macos, options,
+                                       disabled=disabled_drivers)
+                        if with_drivers else [])
+    acpi_decisions = (decide_acpi(hw, macos, disabled=disabled_ssdt)
+                      if with_acpi else [])
     profile = decide_config(hw, macos)
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -913,6 +942,10 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
         decision = (f"\n{proposal.decision_line()}\n"
                     f"Justification : {proposal.justification}\n")
     kext_lines = "".join(f"Kext décidé : {d.line()}\n" for d in decisions)
+    kext_lines += "".join(f"Driver décidé : {d.line()}\n"
+                          for d in driver_decisions)
+    kext_lines += "".join(f"ACPI décidé : {d.line()}\n"
+                          for d in acpi_decisions)
     kext_lines += "".join(line + "\n" for line in profile.lines())
     (out_dir / "hardware.txt").write_text(
         hw.report() + decision
@@ -921,6 +954,14 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
         encoding="utf-8")
     for d in decisions:
         log(f"Kext décidé automatiquement : {d.line()}")
+    for d in driver_decisions:
+        log(f"Driver décidé automatiquement : {d.line()}")
+    if not with_drivers:
+        log("Drivers UEFI : désactivés (--no-drivers).")
+    for d in acpi_decisions:
+        log(f"ACPI décidé automatiquement : {d.line()}")
+    if not with_acpi:
+        log("ACPI/SSDT : désactivés (--no-acpi).")
     if with_kexts and not decisions:
         log("Kexts : aucun Acidanthera (Golden Gate = packs hao).")
 
@@ -972,9 +1013,14 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
             "automatique non appliquée.")
         config_applied = {"skipped": "golden-gate-hao"}
     else:
-        config_applied = apply_config_profile(esp, profile, hw, log)
+        config_applied = apply_config_profile(
+            esp, profile, hw, log, acpi_decisions=acpi_decisions)
     log(f"Options appliquées au config.plist : boot-args "
         f"« {applied['boot_args']} », HideVerbose={options.hide_verbose}")
+    if with_drivers:
+        install_drivers(esp, driver_decisions, opencore, log,
+                        disabled=disabled_drivers,
+                        hide_verbose=options.hide_verbose)
     if with_kexts:
         install_kexts(esp, macos, log, decisions=decisions)
         for d in decisions:
@@ -998,6 +1044,10 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
         "options": options.to_dict(),
         "macos": macos["id"],
         "kexts": [{"name": d.name, "reason": d.reason} for d in decisions],
+        "drivers": [{"name": d.name, "reason": d.reason,
+                     "source": d.source} for d in driver_decisions],
+        "acpi": [{"name": d.name, "reason": d.reason,
+                  "warning": d.warning} for d in acpi_decisions],
         "config_profile": profile.to_dict(),
         "config_applied": config_applied,
     }
@@ -1420,6 +1470,8 @@ def prepare_kit(entry: dict, hw: Hardware, out_dir: Path,
                 "zip_sha256": efi["zip_sha256"]},
         "efi_options": (options or EfiOptions()).to_dict(),
         "kexts": efi.get("kexts", []),
+        "drivers": efi.get("drivers", []),
+        "acpi": efi.get("acpi", []),
         "pins": {"hao": HAO_PIN, "opencore": OPENCORE_VERSION,
                  "oclp_revision": OCLP_REVISION},
         "mac_steps": plan["mac_steps"],
@@ -1962,6 +2014,261 @@ def decide_kexts(hw: Hardware, entry: dict,
 
 
 
+
+# --- drivers UEFI + ACPI décidés automatiquement ---------------------
+# Même principe que les kexts : l'app décide selon le hardware et la
+# version macOS, justifications affichées, désactivation = override
+# avancé. Drivers : release OpenCore épinglée, sauf HfsPlus/HfsPlusLegacy
+# (OcBinaryData épinglé, driver Apple redistribué par Acidanthera,
+# jamais mélangé à OpenHfsPlus). ACPI : SSDT compilés Dortania
+# épinglés uniquement, jamais de DSDT inventée ; HPET/RTC exigent un
+# dump DSDT de la machine réelle, donc avertissement, pas d'invention.
+
+OCBINARYDATA_PIN = "c97da35bc2e0f3905c70a99c9e0ff22435cbf0a7"
+OCBINARYDATA_URL = (
+    "https://raw.githubusercontent.com/acidanthera/OcBinaryData/"
+    f"{OCBINARYDATA_PIN}/Drivers/")
+
+
+@dataclass
+class DriverDecision:
+    """Un driver UEFI décidé automatiquement, avec justification."""
+    name: str                       # fichier .efi
+    reason: str
+    source: str = "opencore"        # opencore | ocbinarydata
+    load_early: bool = False
+    warning: bool = False
+
+    def line(self) -> str:
+        return f"{'⚠ ' if self.warning else ''}{self.name} — {self.reason}"
+
+
+@dataclass
+class AcpiDecision:
+    """Un SSDT décidé automatiquement, avec justification."""
+    name: str                       # fichier .aml (ou sujet d'avertissement)
+    reason: str
+    warning: bool = False
+
+    def line(self) -> str:
+        return f"{'⚠ ' if self.warning else ''}{self.name} — {self.reason}"
+
+
+def _is_laptop(hw: Hardware) -> bool:
+    # ChassisTypes WMI d'abord (8 Portable, 9 Laptop, 10 Notebook,
+    # 14 Sub Notebook, 30 Tablet, 31 Convertible, 32 Detachable),
+    # heuristique nom CPU en repli (détection ancienne/incomplète).
+    if hw.chassis_types:
+        return any(c in (8, 9, 10, 14, 30, 31, 32)
+                   for c in hw.chassis_types)
+    return bool(re.search(r"\d(U|M|H|HQ|Y|G[147])\b|1000M|Mobile",
+                          hw.cpu or "", re.I))
+
+
+def _ps2_input(hw: Hardware) -> str | None:
+    return next((d for d in hw.input_devices or []
+                 if re.search(r"ps/2|ps2", d, re.I)), None)
+
+
+def decide_drivers(hw: Hardware, entry: dict,
+                   options: EfiOptions | None = None,
+                   disabled=None) -> list[DriverDecision]:
+    """Drivers UEFI automatiques selon hardware + macOS + options."""
+    options = options or EfiOptions()
+    decisions: list[DriverDecision] = []
+    family = cpu_generation(hw.cpu)
+    laptop = _is_laptop(hw)
+    golden = entry["id"].startswith("27")
+
+    def add(name, reason, source="opencore", load_early=False):
+        decisions.append(DriverDecision(name, reason, source, load_early))
+
+    add("OpenRuntime.efi",
+        "toujours : runtime OpenCore (NVRAM, mémoire, slide)",
+        load_early=True)
+    # HFS+ : volumes installeur/recovery. HfsPlusLegacy pour Sandy
+    # Bridge et Ivy bas de gamme (Celeron/i3, pas de RDRAND fiable),
+    # OpenHfsPlus libre sur Golden Gate (config hao, pas de binaire
+    # Apple ajouté), HfsPlus sinon. Jamais deux drivers HFS ensemble.
+    if golden:
+        add("OpenHfsPlus.efi",
+            "macOS 27 Golden Gate → OpenHfsPlus libre (route hao, "
+            "aucun binaire Apple ajouté)")
+    elif family == "sandy-bridge" or re.search(
+            r"Celeron|Pentium|i3-", hw.cpu or "", re.I) and family == "ivy-bridge":
+        add("HfsPlusLegacy.efi",
+            f"CPU {hw.cpu or 'ancien'} (RDRAND non fiable) → "
+            "HfsPlusLegacy pour les volumes HFS+ installeur/recovery",
+            source="ocbinarydata")
+    else:
+        add("HfsPlus.efi",
+            f"macOS {entry['id']} → HfsPlus pour les volumes HFS+ "
+            "installeur/recovery (OcBinaryData épinglé)",
+            source="ocbinarydata")
+    if options.show_picker:
+        add("OpenCanopy.efi",
+            "picker graphique affiché → OpenCanopy (thème du picker)")
+    add("ResetNvramEntry.efi",
+        "toujours : entrée Reset NVRAM dans le picker (dépannage)")
+    add("ToggleSipEntry.efi",
+        "toujours : entrée Toggle SIP dans le picker (root patches OCLP)")
+    if options.debug:
+        add("CrScreenshotDxe.efi",
+            "debug OpenCore activé → captures d'écran du picker/boot")
+    if hw.audio_devices:
+        add("AudioDxe.efi",
+            f"audio détecté ({hw.audio_devices[0]}) → AudioDxe "
+            "(son de boot / VoiceOver picker)")
+    ps2 = _ps2_input(hw)
+    if ps2:
+        add("Ps2KeyboardDxe.efi",
+            f"clavier PS/2 détecté ({ps2}) → Ps2KeyboardDxe (picker)")
+        add("Ps2MouseDxe.efi",
+            "entrée PS/2 détectée → Ps2MouseDxe (souris/trackpad picker)")
+    if laptop:
+        add("UsbMouseDxe.efi",
+            "portable détecté → UsbMouseDxe (trackpad/souris USB au picker)")
+    off = {str(d).strip().lower().removesuffix(".efi")
+           for d in (disabled or [])}
+    if off:
+        decisions = [d for d in decisions
+                     if d.name.lower().removesuffix(".efi") not in off]
+    return decisions
+
+
+def decide_acpi(hw: Hardware, entry: dict,
+                disabled=None) -> list[AcpiDecision]:
+    """SSDT automatiques selon plateforme. Dortania épinglé seulement,
+    jamais de DSDT inventée : HPET/RTC = avertissement (dump requis)."""
+    decisions: list[AcpiDecision] = []
+    vendor = cpu_vendor(hw.cpu)
+    family = cpu_generation(hw.cpu)
+    laptop = _is_laptop(hw)
+    hedt = bool(re.search(r"Xeon.*E5|X79|X99|X299", hw.cpu + " " + hw.motherboard,
+                          re.I))
+
+    def add(name, reason):
+        decisions.append(AcpiDecision(name, reason))
+
+    def warn(name, reason):
+        decisions.append(AcpiDecision(name, reason, warning=True))
+
+    if vendor == "amd":
+        if laptop:
+            add("SSDT-EC-USBX-LAPTOP.aml",
+                "AMD portable → EC + USBX (alimentation USB, EC factice)")
+            add("SSDT-PNLF.aml",
+                "AMD portable → rétroéclairage écran (PNLF)")
+        else:
+            add("SSDT-EC-USBX-DESKTOP.aml",
+                "AMD desktop → EC + USBX (alimentation USB, EC factice)")
+            add("SSDT-CPUR.aml",
+                "AMD desktop (B550/A520…) → CPUR (déclaration CPU)")
+    else:
+        if laptop:
+            add("SSDT-EC-USBX-LAPTOP.aml",
+                "Intel portable → EC + USBX (alimentation USB, EC factice)")
+            add("SSDT-PNLF.aml",
+                "Intel portable → rétroéclairage écran (PNLF)")
+        else:
+            add("SSDT-EC-USBX-DESKTOP.aml",
+                "Intel desktop → EC + USBX (alimentation USB, EC factice)")
+        add("SSDT-PLUG-DRTNIA.aml",
+            "Intel → PLUG (power management CPU, plugin-type=1)")
+        if family == "ivy-bridge":
+            add("SSDT-IMEI.aml",
+                "Ivy Bridge → IMEI (iGPU HD 4000 reconnu par macOS)")
+        if family == "coffee-lake":
+            add("SSDT-AWAC.aml",
+                "Coffee Lake → AWAC (horloge système, RTC legacy absent)")
+        if family in ("skylake", "kaby-lake", "coffee-lake"):
+            add("SSDT-PMC.aml",
+                f"{CPU_LABELS.get(family, family)} → PMC (NVRAM native)")
+        if hedt:
+            add("SSDT-UNC.aml", "HEDT (Xeon E5/X79/X99) → UNC (bridge)")
+            add("SSDT-RTC0-RANGE-HEDT.aml",
+                "HEDT → RTC0-RANGE (plage RTC)")
+    if family in ("ivy-bridge", "haswell") or vendor == "amd":
+        warn("SSDT-HPET / SSDT-RTC0",
+             "plateforme ancienne/AMD : HPET/RTC peuvent exiger un "
+             "SSDT sur mesure depuis un dump DSDT de CETTE machine "
+             "(Dortania épinglé n'en fournit pas de générique fiable) "
+             "— non inventé, à générer si IRQ/timer posent problème")
+    off = {str(d).strip().lower().removesuffix(".aml")
+           for d in (disabled or [])}
+    if off:
+        decisions = [d for d in decisions
+                     if d.name.lower().removesuffix(".aml") not in off]
+    return decisions
+
+
+def install_drivers(esp: Path, decisions: list[DriverDecision],
+                    opencore_zip: Path, log=print, fetcher=None,
+                    disabled=None, hide_verbose: bool = False) -> list[dict]:
+    """Installe les drivers décidés dans EFI/OC/Drivers + UEFI.Drivers.
+
+    Fusion avec l'existant (builder hao/OCLP) : on ajoute/remplace les
+    décidés, on retire les désactivés, on ne supprime pas le reste.
+    fetcher injectable pour les tests (HfsPlus OcBinaryData).
+    """
+    import plistlib
+    fetch = fetcher or _fetch_bytes
+    drivers_dir = esp / "EFI" / "OC" / "Drivers"
+    drivers_dir.mkdir(parents=True, exist_ok=True)
+    installed = []
+    with zipfile.ZipFile(opencore_zip) as archive:
+        names = archive.namelist()
+        for d in decisions:
+            if d.warning:
+                continue
+            if d.source == "ocbinarydata":
+                data = fetch(OCBINARYDATA_URL + d.name)
+            else:
+                match = [n for n in names
+                         if n.endswith(f"EFI/OC/Drivers/{d.name}")]
+                if not match:
+                    raise RuntimeError(
+                        f"{d.name} introuvable dans la release OpenCore "
+                        f"{OPENCORE_VERSION}")
+                data = archive.read(match[0])
+            if not data.startswith(b"MZ"):
+                raise RuntimeError(f"Driver invalide (en-tête MZ absent) : {d.name}")
+            (drivers_dir / d.name).write_bytes(data)
+            installed.append({"name": d.name, "reason": d.reason,
+                              "source": d.source})
+            log(f"Driver installé : {d.line()}")
+    config_path = esp / "EFI" / "OC" / "config.plist"
+    with config_path.open("rb") as handle:
+        config = plistlib.load(handle)
+    entries = config.setdefault("UEFI", {}).setdefault("Drivers", [])
+    # Normaliser les entrées chaîne éventuelles en dicts 1.0.8.
+    entries[:] = [{"Path": e, "Enabled": True} if isinstance(e, str) else e
+                  for e in entries]
+    off = {str(x).strip().lower().removesuffix(".efi")
+           for x in (disabled or [])}
+    if off:
+        entries[:] = [e for e in entries
+                      if str(e.get("Path", "")).lower()
+                      .removesuffix(".efi") not in off]
+        for name in off:
+            for path in drivers_dir.glob("*.efi"):
+                if path.name.lower().removesuffix(".efi") == name:
+                    path.unlink()
+    for d in decisions:
+        if d.warning:
+            continue
+        entries[:] = [e for e in entries if e.get("Path") != d.name]
+        entries.append({
+            "Arguments": "", "Comment": "PTech driver automatique",
+            "Enabled": True, "HideVerbose": bool(hide_verbose),
+            "LoadEarly": bool(d.load_early), "Path": d.name})
+    # OpenRuntime en premier (LoadEarly).
+    entries.sort(key=lambda e: 0 if e.get("Path") == "OpenRuntime.efi" else 1)
+    with config_path.open("wb") as handle:
+        plistlib.dump(config, handle, sort_keys=False)
+    return installed
+
+
 # --- config exprès complète selon processeur / plateforme ------------
 # Pas seulement les kexts : SMBIOS, boot-args, quirks Kernel/Booter,
 # patches kernel AMD Vanilla et SSDT de base, décidés depuis le
@@ -2002,9 +2309,6 @@ class ConfigProfile:
         return asdict(self)
 
 
-def _is_laptop(hw: Hardware) -> bool:
-    return bool(re.search(r"\d(U|M|H|HQ|Y|G[147])\b|1000M|Mobile",
-                          hw.cpu or "", re.I))
 
 
 def decide_config(hw: Hardware, entry: dict) -> ConfigProfile:
@@ -2031,7 +2335,7 @@ def decide_config(hw: Hardware, entry: dict) -> ConfigProfile:
             boot_args.append("agdpmod=pikera")
             just.append(f"GPU Navi détecté ({gpu['text']}) → agdpmod=pikera "
                         "(écran noir sans)")
-        if gpu["nvidia_unsupported"] and (gpu["amd_supported"] or gpu["amd_apu"]):
+        if gpu["nvidia_unsupported"] and (gpu["amd_supportéd"] or gpu["amd_apu"]):
             boot_args.append("-wegnoegpu")
             just.append("NVIDIA non supporté à côté d'un GPU utilisable "
                         "→ -wegnoegpu")
@@ -2059,8 +2363,7 @@ def decide_config(hw: Hardware, entry: dict) -> ConfigProfile:
                 "ProvideCurrentCpuInfo": True, "XhciPortLimit": False},
             booter_quirks={**booter, "DevirtualiseMmio": False},
             uefi_quirks=uefi,
-            ssdt=(["SSDT-EC-USBX-LAPTOP.aml", "SSDT-PNLF.aml"] if laptop
-                  else ["SSDT-EC-USBX-DESKTOP.aml", "SSDT-CPUR.aml"]),
+            ssdt=[d.name for d in decide_acpi(hw, entry) if not d.warning],
             amd_kernel_patches=True, justifications=just, warnings=warn)
 
     # Intel (ou inconnu : profil Intel prudent, dit comme tel)
@@ -2092,12 +2395,7 @@ def decide_config(hw: Hardware, entry: dict) -> ConfigProfile:
     if family in ("ivy-bridge", "haswell"):
         warn.append("plateforme ancienne : framebuffer iGPU et "
                     "root patches OCLP probablement requis selon macOS")
-    ssdt = (["SSDT-EC-USBX-LAPTOP.aml", "SSDT-PNLF.aml", "SSDT-PLUG-DRTNIA.aml"]
-            if laptop else
-            ["SSDT-EC-USBX-DESKTOP.aml", "SSDT-PLUG-DRTNIA.aml"]
-            + (["SSDT-AWAC.aml"] if family in ("coffee-lake",) else [])
-            + (["SSDT-PMC.aml"] if family in ("skylake", "kaby-lake",
-                                              "coffee-lake") else []))
+    ssdt = [d.name for d in decide_acpi(hw, entry) if not d.warning]
     return ConfigProfile(
         vendor=vendor, smbios=smbios, boot_args=boot_args,
         kernel_quirks={
@@ -2118,7 +2416,8 @@ def _fetch_bytes(url: str) -> bytes:
 
 
 def apply_config_profile(esp: Path, profile: ConfigProfile, hw: Hardware,
-                         log=print, fetcher=None) -> dict:
+                         log=print, fetcher=None,
+                         acpi_decisions=None) -> dict:
     """Applique SMBIOS/boot-args/quirks/SSDT/patches AMD au config.plist.
 
     SSDT compilés Dortania épinglés (signature AML vérifiée), patches
@@ -2156,7 +2455,17 @@ def apply_config_profile(esp: Path, profile: ConfigProfile, hw: Hardware,
     acpi_dir = esp / "EFI" / "OC" / "ACPI"
     acpi_dir.mkdir(parents=True, exist_ok=True)
     adds = config.setdefault("ACPI", {}).setdefault("Add", [])
-    for name in profile.ssdt:
+    if acpi_decisions is not None:
+        for d in acpi_decisions:
+            log(f"ACPI décidé automatiquement : {d.line()}")
+        ssdt_names = [d.name for d in acpi_decisions if not d.warning]
+        # Retirer du config les SSDT désactivés/non décidés par PTech.
+        adds[:] = [a for a in adds
+                   if a.get("Comment") != "PTech config automatique"
+                   or a.get("Path") in ssdt_names]
+    else:
+        ssdt_names = profile.ssdt
+    for name in ssdt_names:
         data = fetch(DORTANIA_ACPI_URL + name)
         if not data.startswith(b"SSDT"):
             raise RuntimeError(f"SSDT invalide (signature AML absente) : {name}")
@@ -2551,7 +2860,7 @@ def run_gui(catalog: dict) -> int:
     label(sidebar, f"v{VERSION}", size=9, color=ACCENT).pack(
         anchor="w", padx=20, pady=(0, 22))
     for nav in ("Hardware", "Cible", "macOS", "Kexts décidés",
-                "Options", "Journal"):
+                "Drivers décidés", "ACPI décidés", "Options", "Journal"):
         item = label(sidebar, nav, size=10, color=MUTED)
         item.pack(anchor="w", padx=20, pady=5)
     label(sidebar, f"OpenCore {OPENCORE_VERSION}\nGolden Gate",
@@ -2570,9 +2879,24 @@ def run_gui(catalog: dict) -> int:
     body.pack(fill="both", expand=True, padx=22, pady=(0, 16))
     left = tk.Frame(body, bg=BG)
     left.pack(side="left", fill="both", expand=True, padx=(0, 8))
-    right = tk.Frame(body, bg=BG, width=340)
-    right.pack(side="right", fill="y", padx=(8, 0))
-    right.pack_propagate(False)
+    right_wrap = tk.Frame(body, bg=BG, width=356)
+    right_wrap.pack(side="right", fill="y", padx=(8, 0))
+    right_wrap.pack_propagate(False)
+    right_canvas = tk.Canvas(right_wrap, bg=BG, highlightthickness=0,
+                             width=340)
+    right_scroll = ttk.Scrollbar(right_wrap, orient="vertical",
+                                 command=right_canvas.yview,
+                                 style="Vertical.TScrollbar")
+    right_canvas.configure(yscrollcommand=right_scroll.set)
+    right_canvas.pack(side="left", fill="both", expand=True)
+    right_scroll.pack(side="right", fill="y")
+    right = tk.Frame(right_canvas, bg=BG, width=340)
+    right_window = right_canvas.create_window((0, 0), window=right,
+                                              anchor="nw", width=340)
+    right.bind("<Configure>", lambda _e: right_canvas.configure(
+        scrollregion=right_canvas.bbox("all")))
+    right_canvas.bind("<Configure>", lambda e: right_canvas.itemconfigure(
+        right_window, width=e.width))
 
     # --- carte hardware ----------------------------------------------
     hw_card = card(left, "HARDWARE DÉTECTÉ")
@@ -2659,12 +2983,41 @@ def run_gui(catalog: dict) -> int:
     kext_list = tk.Frame(mac_card, bg=CARD)
     kext_list.pack(fill="x")
     disabled_vars: dict[str, tk.BooleanVar] = {}
+    driver_card = card(right, "DRIVERS UEFI DÉCIDÉS")
+    pack_card(driver_card, fill="x", pady=(0, 10))
+    driver_list = tk.Frame(driver_card, bg=CARD)
+    driver_list.pack(fill="x")
+    disabled_driver_vars: dict[str, tk.BooleanVar] = {}
+    acpi_card = card(right, "ACPI / SSDT DÉCIDÉS")
+    pack_card(acpi_card, fill="x", pady=(0, 10))
+    acpi_list = tk.Frame(acpi_card, bg=CARD)
+    acpi_list.pack(fill="x")
+    disabled_ssdt_vars: dict[str, tk.BooleanVar] = {}
 
     def current_macos() -> dict:
         for entry in MACOS_VERSIONS:
             if macos_label(entry) == macos_var.get():
                 return entry
         return MACOS_VERSIONS[-1]
+
+    def _fill_decisions(frame, decisions, vars_dict, empty_text):
+        for child in frame.winfo_children():
+            child.destroy()
+        vars_dict.clear()
+        if not decisions:
+            label(frame, empty_text, size=9, color=MUTED,
+                  wraplength=300).pack(anchor="w")
+            return
+        for d in decisions:
+            label(frame, f"• {d.line()}", size=9,
+                  color=AMBER if d.warning else TEXT,
+                  wraplength=300).pack(anchor="w")
+            if d.warning:
+                continue
+            var = tk.BooleanVar(value=False)
+            vars_dict[d.name] = var
+            check(frame, f"  avancé : désactiver {d.name}",
+                  var).pack(fill="x")
 
     def refresh_kexts() -> None:
         for child in kext_list.winfo_children():
@@ -2674,20 +3027,30 @@ def run_gui(catalog: dict) -> int:
         if not decisions:
             label(kext_list, "• aucun Acidanthera (Golden Gate : packs hao)",
                   size=9, color=MUTED, wraplength=300).pack(anchor="w")
-            return
-        for line in decide_config(hw, current_macos()).lines():
-            label(kext_list, line, size=9, color=ACCENT,
-                  wraplength=300).pack(anchor="w")
-        for d in decisions:
-            label(kext_list, f"• {d.line()}", size=9,
-                  color=AMBER if d.warning else TEXT,
-                  wraplength=300).pack(anchor="w")
-            if d.warning:
-                continue
-            var = tk.BooleanVar(value=False)
-            disabled_vars[d.name] = var
-            check(kext_list, f"  avancé : désactiver {d.name}",
-                  var).pack(fill="x")
+        else:
+            for line in decide_config(hw, current_macos()).lines():
+                label(kext_list, line, size=9, color=ACCENT,
+                      wraplength=300).pack(anchor="w")
+            for d in decisions:
+                label(kext_list, f"• {d.line()}", size=9,
+                      color=AMBER if d.warning else TEXT,
+                      wraplength=300).pack(anchor="w")
+                if d.warning:
+                    continue
+                var = tk.BooleanVar(value=False)
+                disabled_vars[d.name] = var
+                check(kext_list, f"  avancé : désactiver {d.name}",
+                      var).pack(fill="x")
+        try:
+            gui_options = current_options()
+        except Exception:
+            gui_options = EfiOptions(show_picker=True)
+        _fill_decisions(driver_list,
+                        decide_drivers(hw, current_macos(), gui_options),
+                        disabled_driver_vars, "• aucun driver décidé")
+        _fill_decisions(acpi_list,
+                        decide_acpi(hw, current_macos()),
+                        disabled_ssdt_vars, "• aucun SSDT décidé")
 
     def on_macos_change(*_args) -> None:
         macos_warn.configure(text=current_macos()["warning"])
@@ -2707,6 +3070,8 @@ def run_gui(catalog: dict) -> int:
     check(opt_card, "Debug OpenCore", debug_var).pack(fill="x")
     check(opt_card, "HideVerbose (drivers UEFI)", hide_verbose_var).pack(fill="x")
     check(opt_card, "Afficher le picker", show_picker_var).pack(fill="x")
+    show_picker_var.trace_add("write", lambda *_a: refresh_kexts())
+    debug_var.trace_add("write", lambda *_a: refresh_kexts())
 
     def option_row(text):
         row = tk.Frame(opt_card, bg=CARD)
@@ -2841,7 +3206,13 @@ def run_gui(catalog: dict) -> int:
                                  macos=macos, with_kexts=True,
                                  disabled_kexts=[n for n, v in
                                                  disabled_vars.items()
-                                                 if v.get()])
+                                                 if v.get()],
+                                 disabled_drivers=[n for n, v in
+                                                   disabled_driver_vars.items()
+                                                   if v.get()],
+                                 disabled_ssdt=[n for n, v in
+                                                disabled_ssdt_vars.items()
+                                                if v.get()])
                     events.put(("done",
                                 "EFI de base générée.\nRappel : ce n'est pas "
                                 "macOS 27 installé, et seule la cible "
@@ -2944,6 +3315,27 @@ def build_parser() -> argparse.ArgumentParser:
                         metavar="NOM",
                         help="AVANCÉ : retirer un kext décidé "
                              "automatiquement (répétable)")
+    parser.add_argument("--drivers", dest="drivers", action="store_true",
+                        default=True,
+                        help="drivers UEFI automatiques selon hardware "
+                             "(défaut)")
+    parser.add_argument("--no-drivers", dest="drivers",
+                        action="store_false",
+                        help="ne pas installer de drivers UEFI décidés")
+    parser.add_argument("--disable-driver", action="append", default=[],
+                        metavar="NOM",
+                        help="AVANCÉ : retirer un driver décidé "
+                             "(ex. OpenCanopy, répétable)")
+    parser.add_argument("--acpi", dest="acpi", action="store_true",
+                        default=True,
+                        help="SSDT ACPI automatiques selon plateforme "
+                             "(défaut)")
+    parser.add_argument("--no-acpi", dest="acpi", action="store_false",
+                        help="ne pas installer de SSDT décidés")
+    parser.add_argument("--disable-ssdt", action="append", default=[],
+                        metavar="NOM",
+                        help="AVANCÉ : retirer un SSDT décidé "
+                             "(ex. SSDT-PNLF, répétable)")
     parser.add_argument("--wifi", action="store_true",
                         help="forcer le kext Wi-Fi Intel (sinon automatique "
                              "si Wi-Fi Intel détecté)")
@@ -3074,6 +3466,20 @@ def main(argv: list[str] | None = None) -> int:
             print(line)
     else:
         print("Kexts : désactivés (--no-kexts).")
+    if args.drivers:
+        for d in decide_drivers(hw, macos, options,
+                                disabled=args.disable_driver):
+            print(f"Driver décidé automatiquement : {d.line()}")
+    else:
+        print("Drivers UEFI : désactivés (--no-drivers).")
+    if args.acpi:
+        for d in decide_acpi(hw, macos, disabled=args.disable_ssdt):
+            print(f"ACPI décidé automatiquement : {d.line()}")
+        if macos["id"].startswith("27"):
+            print("ACPI Golden Gate : liste indicative, config hao "
+                  "conservée à la génération.")
+    else:
+        print("ACPI/SSDT : désactivés (--no-acpi).")
     if proposal.justification:
         print(f"Justification : {proposal.justification}")
     if proposal.warning:
@@ -3102,7 +3508,11 @@ def main(argv: list[str] | None = None) -> int:
                      injector=("celeron-1000m" if args.injector == "gpu"
                                else "none" if args.injector == "none"
                                else None),
-                     disabled_kexts=args.disable_kext)
+                     disabled_kexts=args.disable_kext,
+                     with_drivers=args.drivers,
+                     disabled_drivers=args.disable_driver,
+                     with_acpi=args.acpi,
+                     disabled_ssdt=args.disable_ssdt)
     except Exception as exc:
         print(f"ERREUR : {exc}", file=sys.stderr)
         return 1

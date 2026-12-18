@@ -860,3 +860,162 @@ class TestSelectionAssetKext(unittest.TestCase):
             ec.resolve_kext_asset(
                 self._kext("itlwm"), macos=ec.find_macos("15.7"),
                 opener=self._opener(["itlwm-v2.3.0.zip"]))
+
+
+class TestDriversAcpiAutomatiques(unittest.TestCase):
+    """Drivers UEFI + SSDT décidés comme les kexts, selon hardware."""
+
+    def _intel_laptop(self):
+        return hw(cpu="Intel(R) Core(TM) i5-4300U",
+                  gpus=["Intel(R) HD Graphics 4400"],
+                  audio_devices=["Realtek High Definition Audio"],
+                  network_devices=["Intel(R) Dual Band Wireless-AC 7260"],
+                  chassis_types=[10],
+                  input_devices=["Clavier PS/2 standard",
+                                 "Souris PS/2 Synaptics"])
+
+    def _amd_desktop(self):
+        return hw(cpu="AMD Ryzen 5 5600", cpu_cores=6,
+                  gpus=["AMD Radeon RX 580"], audio_devices=[],
+                  network_devices=["Realtek Gaming GbE Family Controller"],
+                  chassis_types=[3], input_devices=["Clavier USB HID"])
+
+    def test_drivers_intel_portable(self):
+        d = ec.decide_drivers(self._intel_laptop(), ec.find_macos("15.7"),
+                              ec.EfiOptions(show_picker=True))
+        names = [x.name for x in d]
+        for expected in ("OpenRuntime.efi", "HfsPlus.efi", "OpenCanopy.efi",
+                         "ResetNvramEntry.efi", "ToggleSipEntry.efi",
+                         "AudioDxe.efi", "Ps2KeyboardDxe.efi",
+                         "Ps2MouseDxe.efi", "UsbMouseDxe.efi"):
+            self.assertIn(expected, names)
+        self.assertNotIn("CrScreenshotDxe.efi", names)
+        self.assertTrue(d[0].load_early)
+        hfs = next(x for x in d if x.name == "HfsPlus.efi")
+        self.assertEqual(hfs.source, "ocbinarydata")
+        self.assertTrue(all(x.reason for x in d))
+
+    def test_drivers_amd_desktop_sans_picker_ni_audio(self):
+        d = ec.decide_drivers(self._amd_desktop(), ec.find_macos("15.7"),
+                              ec.EfiOptions(show_picker=False, debug=True))
+        names = [x.name for x in d]
+        self.assertIn("OpenRuntime.efi", names)
+        self.assertIn("CrScreenshotDxe.efi", names)      # debug
+        self.assertNotIn("OpenCanopy.efi", names)        # picker masqué
+        self.assertNotIn("AudioDxe.efi", names)          # pas d'audio
+        self.assertNotIn("Ps2KeyboardDxe.efi", names)    # USB seulement
+        self.assertNotIn("UsbMouseDxe.efi", names)       # desktop
+
+    def test_hfs_legacy_celeron_et_openhfs_golden(self):
+        celeron = hw(cpu="Intel(R) Celeron(R) CPU 1000M",
+                     gpus=["Intel(R) HD Graphics"], chassis_types=[10])
+        names = [x.name for x in ec.decide_drivers(
+            celeron, ec.find_macos("13.7"))]
+        self.assertIn("HfsPlusLegacy.efi", names)
+        self.assertNotIn("HfsPlus.efi", names)
+        golden = [x.name for x in ec.decide_drivers(
+            self._intel_laptop(), ec.find_macos("27.2.1"))]
+        self.assertIn("OpenHfsPlus.efi", golden)
+        self.assertNotIn("HfsPlus.efi", golden)
+
+    def test_acpi_intel_portable_vs_amd_desktop(self):
+        intel = ec.decide_acpi(self._intel_laptop(), ec.find_macos("15.7"))
+        inames = [x.name for x in intel if not x.warning]
+        for expected in ("SSDT-EC-USBX-LAPTOP.aml", "SSDT-PNLF.aml",
+                         "SSDT-PLUG-DRTNIA.aml"):
+            self.assertIn(expected, inames)
+        self.assertNotIn("SSDT-CPUR.aml", inames)
+        amd = ec.decide_acpi(self._amd_desktop(), ec.find_macos("15.7"))
+        anames = [x.name for x in amd if not x.warning]
+        self.assertIn("SSDT-EC-USBX-DESKTOP.aml", anames)
+        self.assertIn("SSDT-CPUR.aml", anames)
+        self.assertNotIn("SSDT-PNLF.aml", anames)
+        self.assertNotIn("SSDT-PLUG-DRTNIA.aml", anames)
+        # HPET/RTC : avertissement, jamais inventé
+        self.assertTrue(any(x.warning and "HPET" in x.name for x in amd))
+        # decide_config partage la même source SSDT
+        profile = ec.decide_config(self._amd_desktop(),
+                                   ec.find_macos("15.7"))
+        self.assertEqual(profile.ssdt, anames)
+
+    def test_acpi_generations_intel(self):
+        coffee = hw(cpu="Intel(R) Core(TM) i7-8700K",
+                    gpus=["Intel(R) UHD Graphics 630"], chassis_types=[3])
+        names = [x.name for x in ec.decide_acpi(
+            coffee, ec.find_macos("15.7")) if not x.warning]
+        self.assertIn("SSDT-AWAC.aml", names)
+        self.assertIn("SSDT-PMC.aml", names)
+        ivy = hw(cpu="Intel(R) Core(TM) i5-3210M",
+                 gpus=["Intel(R) HD Graphics 4000"], chassis_types=[9])
+        names = [x.name for x in ec.decide_acpi(
+            ivy, ec.find_macos("13.7")) if not x.warning]
+        self.assertIn("SSDT-IMEI.aml", names)
+
+    def test_desactivation_drivers_et_ssdt(self):
+        d = ec.decide_drivers(self._intel_laptop(), ec.find_macos("15.7"),
+                              ec.EfiOptions(show_picker=True),
+                              disabled=["OpenCanopy", "AudioDxe.efi"])
+        names = [x.name for x in d]
+        self.assertNotIn("OpenCanopy.efi", names)
+        self.assertNotIn("AudioDxe.efi", names)
+        a = ec.decide_acpi(self._intel_laptop(), ec.find_macos("15.7"),
+                           disabled=["SSDT-PNLF"])
+        self.assertNotIn("SSDT-PNLF.aml", [x.name for x in a])
+        args = ec.build_parser().parse_args(
+            ["--no-drivers", "--disable-driver", "OpenCanopy",
+             "--no-acpi", "--disable-ssdt", "SSDT-PNLF"])
+        self.assertFalse(args.drivers)
+        self.assertFalse(args.acpi)
+        self.assertEqual(args.disable_driver, ["OpenCanopy"])
+        self.assertEqual(args.disable_ssdt, ["SSDT-PNLF"])
+
+    def test_install_drivers_fusion_config(self):
+        import plistlib
+        import zipfile as zf
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            esp = tmp / "esp"
+            oc = esp / "EFI" / "OC"
+            (oc / "Drivers").mkdir(parents=True)
+            (oc / "Drivers" / "OpenCanopy.efi").write_bytes(b"MZold")
+            with (oc / "config.plist").open("wb") as fh:
+                plistlib.dump({"UEFI": {"Drivers": [
+                    {"Path": "OpenCanopy.efi", "Enabled": True},
+                    {"Path": "HaoDriver.efi", "Enabled": True}]}}, fh)
+            oc_zip = tmp / "OpenCore.zip"
+            with zf.ZipFile(oc_zip, "w") as archive:
+                for name in ("OpenRuntime.efi", "ResetNvramEntry.efi"):
+                    archive.writestr(f"X64/EFI/OC/Drivers/{name}", b"MZ" + name.encode())
+            decisions = [
+                ec.DriverDecision("OpenRuntime.efi", "toujours",
+                                  load_early=True),
+                ec.DriverDecision("HfsPlus.efi", "hfs",
+                                  source="ocbinarydata"),
+                ec.DriverDecision("ResetNvramEntry.efi", "picker"),
+            ]
+            installed = ec.install_drivers(
+                esp, decisions, oc_zip, log=lambda *a: None,
+                fetcher=lambda url: b"MZhfsplus",
+                disabled=["OpenCanopy"])
+            self.assertEqual(len(installed), 3)
+            self.assertTrue((oc / "Drivers" / "HfsPlus.efi").is_file())
+            self.assertFalse((oc / "Drivers" / "OpenCanopy.efi").exists())
+            with (oc / "config.plist").open("rb") as fh:
+                cfg = plistlib.load(fh)
+            entries = cfg["UEFI"]["Drivers"]
+            paths = [e["Path"] for e in entries]
+            self.assertEqual(paths[0], "OpenRuntime.efi")
+            self.assertIn("HaoDriver.efi", paths)      # existant conservé
+            self.assertNotIn("OpenCanopy.efi", paths)  # désactivé retiré
+            runtime = entries[0]
+            self.assertTrue(runtime["LoadEarly"])
+            self.assertIn("HideVerbose", runtime)
+
+    def test_wmi_chassis_et_entrees(self):
+        parsed = ec.parse_wmi_json(json.dumps({
+            "cpu": "Intel(R) Core(TM) i5-4300U", "gpus": [],
+            "chassis_types": [10],
+            "input_devices": ["Clavier PS/2 standard"]}))
+        self.assertEqual(parsed.chassis_types, [10])
+        self.assertTrue(ec._is_laptop(parsed))
+        self.assertIsNotNone(ec._ps2_input(parsed))

@@ -161,6 +161,35 @@ l'image finale sous Windows ; elle prépare tout le reste.
 
 ## Version macOS, BaseSystem, kexts automatiques, injecteur (v0.5.1)
 
+### Drivers UEFI + ACPI automatiques (v0.7.0)
+
+Même principe que les kexts : décidés selon le hardware détecté
+(châssis portable/desktop et entrées PS/2/USB via WMI) et la version
+macOS, justifications affichées (cartes GUI « DRIVERS UEFI DÉCIDÉS »
+et « ACPI / SSDT DÉCIDÉS », CLI, `hardware.txt`, manifest du kit),
+désactivation en override avancé (`--no-drivers`,
+`--disable-driver NOM`, `--no-acpi`, `--disable-ssdt NOM`).
+
+**Drivers** (release OpenCore 1.0.8 épinglée, fusionnés avec
+l'existant hao/OCLP dans `EFI/OC/Drivers` + `UEFI.Drivers`) :
+OpenRuntime toujours (LoadEarly), HfsPlus (OcBinaryData épinglé
+`c97da35`) pour les volumes HFS+ installeur/recovery,
+HfsPlusLegacy sur Sandy Bridge / Ivy bas de gamme (Celeron, RDRAND
+non fiable), OpenHfsPlus libre sur Golden Gate 27, OpenCanopy si
+picker graphique, ResetNvramEntry + ToggleSipEntry toujours,
+CrScreenshotDxe si debug, AudioDxe si audio détecté,
+Ps2KeyboardDxe/Ps2MouseDxe si entrée PS/2 détectée, UsbMouseDxe
+sur portable. Jamais deux drivers HFS ensemble.
+
+**ACPI** (SSDT compilés Dortania épinglés `60029d4`, signature AML
+vérifiée, `ACPI.Add`) : EC-USBX laptop/desktop, PNLF portable,
+PLUG Intel, IMEI Ivy Bridge, AWAC Coffee Lake, PMC
+Skylake/Kaby/Coffee, CPUR AMD desktop, UNC + RTC0-RANGE HEDT.
+**Jamais de DSDT inventée** : HPET/RTC sur plateforme ancienne/AMD =
+avertissement explicite (SSDT sur mesure depuis un dump DSDT de la
+machine réelle, non fourni par le pin Dortania). Golden Gate 27 :
+liste ACPI indicative, config hao conservée à la génération.
+
 ### Config exprès selon processeur (v0.6.0)
 
 Intel et AMD ne reçoivent **pas** la même sélection. **Intel** : Lilu/VirtualSMC/WhateverGreen, AppleALC si audio, IntelMausi/AirportItlwm seulement si cartes Intel détectées, SMBIOS iMac/MacBookPro selon génération et portable/desktop, `alcid=1`, `igfxonln=1` portable, SSDT EC-USBX/PNLF/PLUG (+AWAC/PMC selon génération). **AMD Ryzen** : Lilu/VirtualSMC + AMDRyzenCPUPowerManagement + SMCAMDProcessor (0.7.2f1) + AppleMCEReporterDisabler codeless généré + RestrictEvents 1.1.6, WhateverGreen seulement si GPU AMD supporté (Polaris/Navi, `agdpmod=pikera` si Navi), RealtekRTL8111/LucyRTL8125/AtherosE2200/AirportBrcmFixup selon cartes détectées, jamais IntelMausi/AirportItlwm sans carte Intel réelle, SMBIOS iMacPro1,1/MacPro7,1, quirks `ProvideCurrentCpuInfo` + `CustomSMBIOSGuid`, **patches kernel AMD Vanilla épinglés** (AMD-OSX `eaf52ef`, nombre de cœurs WMI injecté dans le patch `cpuid_cores_per_package`) et SSDT EC-USBX/CPUR (desktop) ou EC-USBX-LAPTOP/PNLF (portable), SSDT Dortania épinglés (`60029d4`, signature AML vérifiée). NVIDIA Kepler = avertissement root patches OCLP, Pascal/RTX = aucun driver, WhateverGreen non ajouté à l'aveugle. Justifications affichées par kext et par config (GUI, CLI, `hardware.txt`). Golden Gate 27 : config hao conservée, profil non appliqué, AMD reste hors route hao (Intel uniquement).
