@@ -1,0 +1,26 @@
+{
+  "celeron-1366": {
+    "label": "Celeron 1000M dalle 1366x768",
+    "device_id": "0x156",
+    "spoof_id": "0x166",
+    "ig_platform_id": "0x1660003",
+    "stolenmem": "0x1300000",
+    "fbmem": "0x900000"
+  },
+  "celeron-1600": {
+    "label": "Celeron 1000M dalle 1600x900+",
+    "device_id": "0x156",
+    "spoof_id": "0x166",
+    "ig_platform_id": "0x1660004",
+    "stolenmem": "0x1300000",
+    "fbmem": "0x900000"
+  },
+  "celeron-minimal": {
+    "label": "Celeron 1000M minimal sans patch m\u00e9moire",
+    "device_id": "0x156",
+    "spoof_id": "0x166",
+    "ig_platform_id": "0x1660003",
+    "stolenmem": null,
+    "fbmem": null
+  }
+}
