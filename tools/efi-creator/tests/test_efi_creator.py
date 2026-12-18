@@ -585,3 +585,88 @@ class TestMacosKextsInjecteur(unittest.TestCase):
         self.assertEqual(args.macos, "15.7")
         self.assertTrue(args.kexts and args.wifi and args.download_basesystem)
         self.assertEqual(args.injector, "gpu")
+
+
+class TestKextsAutomatiques(unittest.TestCase):
+    def _names(self, hw, macos="15.7", **kw):
+        return [d.name for d in ec.decide_kexts(hw, ec.find_macos(macos), **kw)]
+
+    def test_mapping_hardware_complet(self):
+        h = hw(cpu="Intel(R) Core(TM) i5-4300U", gpus=["Intel(R) HD Graphics 4400"],
+               audio_devices=["Realtek High Definition Audio"],
+               network_devices=["Intel(R) Ethernet Connection I218-LM",
+                                "Intel(R) Dual Band Wireless-AC 7260"])
+        decisions = ec.decide_kexts(h, ec.find_macos("14.8"))
+        names = [d.name for d in decisions]
+        self.assertEqual(names[:3], ["Lilu", "VirtualSMC", "WhateverGreen"])
+        for expected in ("AppleALC", "IntelMausi", "AirportItlwm"):
+            self.assertIn(expected, names)
+        reasons = {d.name: d.reason for d in decisions}
+        self.assertIn("Wi-Fi Intel détecté", reasons["AirportItlwm"])
+        self.assertIn("Ethernet Intel détecté", reasons["IntelMausi"])
+        self.assertIn("audio détecté", reasons["AppleALC"])
+        # Sequoia : itlwm au lieu d'AirportItlwm
+        self.assertIn("itlwm", self._names(h, "15.7"))
+        # Tahoe : AppleALC exclu (AppleHDA retiré), itlwm présent
+        tahoe = self._names(h, "26.7")
+        self.assertNotIn("AppleALC", tahoe)
+        self.assertIn("itlwm", tahoe)
+
+    def test_non_intel_et_aucun_audio(self):
+        h = hw(audio_devices=[],
+               network_devices=["Realtek PCIe GbE Family Controller",
+                                "Broadcom 802.11ac Network Adapter"])
+        names = self._names(h)
+        self.assertEqual(names, ["Lilu", "VirtualSMC", "WhateverGreen"])
+
+    def test_inconnu_prudent_sans_wifi_devine(self):
+        names = self._names(hw())  # audio/réseau inconnus (None)
+        self.assertIn("AppleALC", names)
+        self.assertIn("IntelMausi", names)
+        self.assertNotIn("itlwm", names)
+        self.assertNotIn("AirportItlwm", names)
+
+    def test_injecteur_automatique_celeron(self):
+        h = hw(cpu="Intel(R) Celeron(R) CPU 1000M @ 1.80GHz",
+               gpus=["Intel(R) HD Graphics"], audio_devices=[],
+               network_devices=[])
+        decisions = ec.decide_kexts(h, ec.find_macos("15.7"))
+        injector = [d for d in decisions if d.injector]
+        self.assertEqual(len(injector), 1)
+        self.assertEqual(injector[0].name, "PTechIntelHDInjector")
+        self.assertIn("automatique", injector[0].reason)
+
+    def test_disabled_override_avance(self):
+        h = hw(audio_devices=["Realtek High Definition Audio"],
+               network_devices=["Intel(R) Ethernet Connection I219-V"])
+        names = self._names(h, disabled=["AppleALC", "intelmausi"])
+        self.assertNotIn("AppleALC", names)
+        self.assertNotIn("IntelMausi", names)
+        self.assertIn("Lilu", names)
+
+    def test_golden_gate_aucun_acidanthera(self):
+        self.assertEqual(self._names(hw(), "27.2.1"), [])
+
+    def test_parse_wmi_audio_reseau(self):
+        parsed = ec.parse_wmi_json(json.dumps({
+            "smbios_name": "Aspire E1-571", "cpu": "Celeron 1000M",
+            "gpus": ["Intel(R) HD Graphics"],
+            "audio_devices": "Realtek High Definition Audio",
+            "network_devices": ["Intel(R) Centrino(R) Wireless-N 2230",
+                                "Broadcom NetLink (TM) Gigabit Ethernet"],
+            "ram_bytes": 4294967296}))
+        self.assertEqual(parsed.audio_devices,
+                         ["Realtek High Definition Audio"])
+        self.assertEqual(len(parsed.network_devices), 2)
+        names = self._names(parsed, "14.8")
+        self.assertIn("AirportItlwm", names)      # Wi-Fi Intel détecté
+        self.assertNotIn("IntelMausi", names)     # Ethernet Broadcom
+        self.assertIn("PTechIntelHDInjector", names)
+
+    def test_cli_kexts_defaut_et_no_kexts(self):
+        self.assertTrue(ec.build_parser().parse_args([]).kexts)
+        self.assertTrue(ec.build_parser().parse_args(["--kexts"]).kexts)
+        self.assertFalse(ec.build_parser().parse_args(["--no-kexts"]).kexts)
+        args = ec.build_parser().parse_args(
+            ["--disable-kext", "AppleALC", "--disable-kext", "itlwm"])
+        self.assertEqual(args.disable_kext, ["AppleALC", "itlwm"])

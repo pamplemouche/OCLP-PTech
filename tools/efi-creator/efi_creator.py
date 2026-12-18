@@ -32,9 +32,11 @@ Usage :
   PTech-EFI-Creator.exe --prepare --dry-run
                                         plan du kit, sans téléchargement
   Versions macOS : --macos 13.7|14.8|15.7|26.7|27.2.1,
-  --download-basesystem (macrecovery, depuis Apple), --kexts
-  [--wifi] (Acidanthera épinglés assortis), --injector gpu
-  (injecteur codeless Celeron 1000M), --list-macos
+  --download-basesystem (macrecovery, depuis Apple), --list-macos
+  Kexts : choisis AUTOMATIQUEMENT selon le hardware détecté
+  (audio/réseau/GPU) et --macos ; --no-kexts pour couper,
+  --disable-kext NOM (répétable, avancé) pour en retirer un.
+  --kexts/--wifi/--injector gpu restent acceptés (forçage).
   Options EFI : --verbose, --debug, --hide-verbose,
   --show-picker/--no-picker, --picker-timeout N, --sip NIVEAU,
   --secure-boot-model MODELE, --scan-policy all|internal|external
@@ -57,7 +59,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 APP_NAME = "PTech EFI Creator"
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 
 # Pièces épinglées (mêmes pins que golden/ du repo OCLP-PTech).
 OPENCORE_VERSION = "1.0.8"
@@ -315,6 +317,9 @@ class Hardware:
     gpus: list[str] = field(default_factory=list)
     motherboard: str = ""
     ram_gb: float | None = None
+    # None = inconnu (détection absente/ancienne), [] = détecté : aucun.
+    audio_devices: list[str] | None = None
+    network_devices: list[str] | None = None
     raw: dict = field(default_factory=dict)
 
     @property
@@ -334,6 +339,14 @@ class Hardware:
             "GPU           : " + (", ".join(self.gpus) if self.gpus else "inconnu"),
             f"Carte mère    : {self.motherboard or 'inconnue'}",
             f"RAM           : {self.ram_gb:.1f} Gio" if self.ram_gb else "RAM           : inconnue",
+            "Audio         : " + (", ".join(self.audio_devices)
+                                   if self.audio_devices else
+                                   "aucun détecté" if self.audio_devices == []
+                                   else "inconnu"),
+            "Réseau        : " + (", ".join(self.network_devices)
+                                   if self.network_devices else
+                                   "aucun détecté" if self.network_devices == []
+                                   else "inconnu"),
         ]
         return "\n".join(lines) + "\n"
 
@@ -346,6 +359,9 @@ $system  = Get-CimInstance Win32_ComputerSystem
 $cpu     = Get-CimInstance Win32_Processor | Select-Object -First 1
 $gpus    = Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }
 $board   = Get-CimInstance Win32_BaseBoard
+$audio   = Get-CimInstance Win32_SoundDevice | ForEach-Object { $_.Name }
+$network = Get-CimInstance Win32_NetworkAdapter |
+  Where-Object { $_.PhysicalAdapter } | ForEach-Object { $_.Name }
 [ordered]@{
   smbios_name    = $product.Name
   smbios_version = $product.Version
@@ -355,6 +371,8 @@ $board   = Get-CimInstance Win32_BaseBoard
   gpus           = @($gpus)
   motherboard    = ($board.Manufacturer + ' ' + $board.Product).Trim()
   ram_bytes      = [int64]$system.TotalPhysicalMemory
+  audio_devices  = @($audio)
+  network_devices = @($network)
 } | ConvertTo-Json -Compress
 """
 
@@ -373,6 +391,14 @@ def parse_wmi_json(text: str) -> Hardware:
     if isinstance(gpus, str):
         gpus = [gpus]
     ram = data.get("ram_bytes")
+    def _names(*keys):
+        for key in keys:
+            if key in data:
+                value = data.get(key) or []
+                if isinstance(value, str):
+                    value = [value]
+                return [str(v).strip() for v in value if v and str(v).strip()]
+        return None
     return Hardware(
         available=True,
         smbios_model=smbios,
@@ -381,6 +407,8 @@ def parse_wmi_json(text: str) -> Hardware:
         gpus=[g.strip() for g in gpus if g and g.strip()],
         motherboard=(data.get("motherboard") or "").strip(),
         ram_gb=(ram / (1024 ** 3)) if ram else None,
+        audio_devices=_names("audio_devices", "audio"),
+        network_devices=_names("network_devices", "network", "networks"),
         raw=data,
     )
 
@@ -626,8 +654,8 @@ def decide_target(hw: Hardware, catalog: dict,
         "expérimental uniquement"
         + ("" if entry["status"] == "proven" else
            " ; cible générée untested, boot non prouvé")
-        + (" Celeron 1000M détecté : injecteur GPU codeless requis "
-           "(--injector gpu), pas de Metal, accélération non garantie."
+        + (" Celeron 1000M détecté : injecteur GPU codeless ajouté "
+           "automatiquement, pas de Metal, accélération non garantie."
            if re.search(r"Celeron[^0-9]*1000M", hw.cpu or "", re.I) else "")
         + ".",
         f"CPU {CPU_LABELS[family]}{gpu_part} → cible {entry['model']}.")
@@ -839,8 +867,9 @@ def ensure_boot_efi(esp: Path, opencore_zip: Path, log=print) -> None:
 def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
                  proposal: Proposal | None = None,
                  options: EfiOptions | None = None,
-                 macos: dict | None = None, with_kexts: bool = False,
-                 wifi: bool = False, injector: str | None = None) -> dict:
+                 macos: dict | None = None, with_kexts: bool = True,
+                 wifi: bool = False, injector: str | None = None,
+                 disabled_kexts=None) -> dict:
     """Télécharge les pièces épinglées et lance build-efi.py de hao.
 
     Stubs macOS-only injectés avant le builder (cause de l'échec
@@ -848,6 +877,15 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
     (HideVerbose 1.0.8 + options) et retrait des binaires Apple.
     """
     options = (options or EfiOptions()).validate()
+    macos = macos or find_macos("27.2.1")
+    # Kexts AUTOMATIQUES selon hardware détecté (défaut) ; --no-kexts
+    # coupe tout, disabled_kexts = override avancé par nom.
+    decisions = (decide_kexts(hw, macos, disabled=disabled_kexts,
+                              force_wifi=wifi,
+                              force_injector=(injector == "celeron-1000m"))
+                 if with_kexts else [])
+    if injector == "none":
+        decisions = [d for d in decisions if not d.injector]
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     esp = out_dir / "esp"
@@ -868,10 +906,16 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
     if proposal is not None:
         decision = (f"\n{proposal.decision_line()}\n"
                     f"Justification : {proposal.justification}\n")
+    kext_lines = "".join(f"Kext décidé : {d.line()}\n" for d in decisions)
     (out_dir / "hardware.txt").write_text(
         hw.report() + decision
-        + f"Cible : {entry['model']} ({entry['status']})\n",
+        + f"Cible : {entry['model']} ({entry['status']})\n"
+        + f"macOS cible : {macos_label(macos)}\n" + kext_lines,
         encoding="utf-8")
+    for d in decisions:
+        log(f"Kext décidé automatiquement : {d.line()}")
+    if with_kexts and not decisions:
+        log("Kexts : aucun Acidanthera (Golden Gate = packs hao).")
 
     builder = hao_src / "release" / "stages" / "build-efi.py"
     if not builder.is_file():
@@ -917,10 +961,11 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
     applied = apply_efi_options(esp, options)
     log(f"Options appliquées au config.plist : boot-args "
         f"« {applied['boot_args']} », HideVerbose={options.hide_verbose}")
-    if with_kexts and macos is not None:
-        install_kexts(esp, macos, log, wifi=wifi)
-    if injector:
-        install_injector(esp, injector, log)
+    if with_kexts:
+        install_kexts(esp, macos, log, decisions=decisions)
+        for d in decisions:
+            if d.injector:
+                install_injector(esp, d.injector, log)
     check_no_apple_boot_efi(esp)
 
     zip_path = out_dir / "boot-efi.zip"
@@ -937,6 +982,8 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
         "record": str(out_dir / "base-efi.json"),
         "log": str(log_path),
         "options": options.to_dict(),
+        "macos": macos["id"],
+        "kexts": [{"name": d.name, "reason": d.reason} for d in decisions],
     }
     log(f"EFI générée : {esp}")
     log(f"Archive     : {zip_path} (sha256 {result['zip_sha256']})")
@@ -1356,6 +1403,7 @@ def prepare_kit(entry: dict, hw: Hardware, out_dir: Path,
         "efi": {"dir": "efi/esp", "zip": "efi/boot-efi.zip",
                 "zip_sha256": efi["zip_sha256"]},
         "efi_options": (options or EfiOptions()).to_dict(),
+        "kexts": efi.get("kexts", []),
         "pins": {"hao": HAO_PIN, "opencore": OPENCORE_VERSION,
                  "oclp_revision": OCLP_REVISION},
         "mac_steps": plan["mac_steps"],
@@ -1608,6 +1656,100 @@ def kexts_for_macos(entry: dict, wifi: bool = False,
     return selected
 
 
+@dataclass
+class KextDecision:
+    """Un kext décidé automatiquement, avec sa justification."""
+    name: str
+    reason: str
+    kext: dict | None = None        # entrée KEXT_CATALOG, si kext téléchargé
+    injector: str | None = None     # profil injecteur codeless, si généré
+
+    def line(self) -> str:
+        return f"{self.name} — {self.reason}"
+
+
+def _is_intel_wifi(name: str) -> bool:
+    return bool(re.search(r"intel", name or "", re.I) and re.search(
+        r"wireless|wi-?fi|802\.11|dual band|\bAX\d{3}\b|\bAC \d{4}\b",
+        name or "", re.I))
+
+
+def _is_intel_ethernet(name: str) -> bool:
+    return bool(re.search(r"intel", name or "", re.I)
+                and not _is_intel_wifi(name)
+                and re.search(r"ethernet|gigabit|\bI2\d\d\b|825\d\d|"
+                              r"connection", name or "", re.I))
+
+
+def decide_kexts(hw: Hardware, entry: dict,
+                 disabled=None, force_wifi: bool = False,
+                 force_injector: bool = False) -> list[KextDecision]:
+    """Choix AUTOMATIQUE des kexts selon le hardware détecté.
+
+    Base toujours (Lilu/VirtualSMC/WhateverGreen), AppleALC si audio
+    détecté et macOS compatible, IntelMausi si Ethernet Intel,
+    AirportItlwm/itlwm si Wi-Fi Intel, injecteur GPU si GPU sans
+    kext dédié (Celeron 1000M). Inconnu (détection absente) : choix
+    prudent documenté = AppleALC + IntelMausi inclus (ils ne matchent
+    que le hardware compatible, inertes sinon), pas de Wi-Fi deviné.
+    `disabled` = override avancé, noms à retirer.
+    """
+    if entry["id"].startswith("27"):
+        return []  # Golden Gate : kexts des packs hao, pas Acidanthera
+    kernel = _kernel_tuple(entry["kernel"])
+    by_name = {k["name"]: k for k in KEXT_CATALOG}
+    decisions: list[KextDecision] = []
+
+    def add(name: str, reason: str) -> None:
+        kext = by_name[name]
+        if kernel < _kernel_tuple(kext["min_kernel"]):
+            return
+        if kext["max_kernel"] and kernel > _kernel_tuple(kext["max_kernel"]):
+            return
+        decisions.append(KextDecision(name, reason, kext=kext))
+
+    add("Lilu", "base toujours (framework de patching, premier)")
+    add("VirtualSMC", "base toujours (émulation SMC)")
+    add("WhateverGreen", "base toujours (patches GPU)")
+
+    if hw.audio_devices:
+        add("AppleALC", f"audio détecté ({hw.audio_devices[0]}) → AppleALC")
+    elif hw.audio_devices is None:
+        add("AppleALC", "audio inconnu → AppleALC par défaut prudent "
+                        "(inerte si codec incompatible)")
+    # audio_devices == [] : aucun audio détecté, pas d'AppleALC.
+
+    networks = hw.network_devices
+    wifi_dev = next((n for n in networks or [] if _is_intel_wifi(n)), None)
+    eth_dev = next((n for n in networks or [] if _is_intel_ethernet(n)), None)
+    if eth_dev:
+        add("IntelMausi", f"Ethernet Intel détecté ({eth_dev}) → IntelMausi")
+    elif networks is None:
+        add("IntelMausi", "réseau inconnu → IntelMausi par défaut prudent "
+                          "(inerte si Ethernet non Intel)")
+    wifi_name = "AirportItlwm" if kernel <= (23, 99, 99) else "itlwm"
+    if wifi_dev:
+        add(wifi_name, f"Wi-Fi Intel détecté ({wifi_dev}) → {wifi_name}")
+    elif force_wifi:
+        add(wifi_name, f"Wi-Fi Intel forcé (--wifi) → {wifi_name}")
+
+    gpu_fam, gpu_label = gpu_family(hw.gpus)
+    if force_injector or gpu_fam == "intel-hd-ivy" or re.search(
+            r"Celeron[^0-9]*1000M", hw.cpu or "", re.I):
+        reason = ("injecteur forcé (--injector gpu)" if force_injector else
+                  f"GPU sans kext dédié ({gpu_label or 'Intel HD Celeron 1000M'})"
+                  " → injecteur codeless automatique")
+        decisions.append(KextDecision(
+            "PTechIntelHDInjector", reason, injector="celeron-1000m"))
+
+    off = {str(d).strip().lower() for d in (disabled or [])}
+    if off:
+        decisions = [d for d in decisions
+                     if d.name.lower() not in off
+                     and not (d.injector and "injector" in off)]
+    return decisions
+
+
 def resolve_kext_asset(kext: dict, opener=None) -> str:
     """URL d'asset RELEASE du tag épinglé, via l'API GitHub officielle."""
     api = (f"https://api.github.com/repos/{kext['repo']}/releases/"
@@ -1663,8 +1805,9 @@ def add_kext_to_config(esp: Path, bundle_name: str,
 
 
 def install_kexts(esp: Path, entry: dict, log=print, wifi: bool = False,
-                  ethernet: bool = True) -> list[dict]:
-    """Télécharge les kexts assortis et les injecte dans l'EFI."""
+                  ethernet: bool = True,
+                  decisions: list[KextDecision] | None = None) -> list[dict]:
+    """Télécharge les kexts décidés et les injecte dans l'EFI."""
     if entry["id"].startswith("27"):
         log("Golden Gate : kexts fournis par les packs hao de l'image, "
             "sélection Acidanthera non appliquée.")
@@ -1672,7 +1815,15 @@ def install_kexts(esp: Path, entry: dict, log=print, wifi: bool = False,
     cache = cache_dir() / "kexts"
     cache.mkdir(parents=True, exist_ok=True)
     installed = []
-    for kext in kexts_for_macos(entry, wifi=wifi, ethernet=ethernet):
+    if decisions is None:
+        decisions = [KextDecision(k["name"], k["role"], kext=k)
+                     for k in kexts_for_macos(entry, wifi=wifi,
+                                              ethernet=ethernet)]
+    for decision in decisions:
+        if decision.kext is None:
+            continue
+        kext = decision.kext
+        log(f"Kext décidé : {decision.line()}")
         url = resolve_kext_asset(kext)
         zip_path = cache / f"{kext['name']}-{kext['version']}.zip"
         if not zip_path.is_file():
@@ -1693,7 +1844,7 @@ def install_kexts(esp: Path, entry: dict, log=print, wifi: bool = False,
                            kext["max_kernel"])
         log(f"Kext installé : {kext['name']} {kext['version']} "
             f"({kext['role']})")
-        installed.append(kext)
+        installed.append({**kext, "reason": decision.reason})
     for note in KEXT_NOTES:
         log("Note : " + note)
     return installed
@@ -1869,7 +2020,9 @@ def run_gui(catalog: dict) -> int:
                 ("CPU", hw.cpu or "inconnu"),
                 ("GPU", ", ".join(hw.gpus) or "inconnu"),
                 ("Carte mère", hw.motherboard or "inconnue"),
-                ("RAM", f"{hw.ram_gb:.1f} Gio" if hw.ram_gb else "inconnue")]
+                ("RAM", f"{hw.ram_gb:.1f} Gio" if hw.ram_gb else "inconnue"),
+                ("Audio", ", ".join(hw.audio_devices or []) or "inconnu"),
+                ("Réseau", ", ".join(hw.network_devices or []) or "inconnu")]
     else:
         rows = [("Détection", hw.reason)]
     for name, value in rows:
@@ -1929,12 +2082,11 @@ def run_gui(catalog: dict) -> int:
     macos_warn = label(mac_card, MACOS_VERSIONS[-1]["warning"], size=8,
                        color=AMBER, wraplength=300)
     macos_warn.pack(anchor="w", fill="x", pady=(0, 6))
-    kexts_var = tk.BooleanVar(value=True)
-    wifi_var = tk.BooleanVar(value=False)
-    injector_var = tk.BooleanVar(value=False)
-    check(mac_card, "Kexts Acidanthera assortis", kexts_var).pack(fill="x")
-    check(mac_card, "Wi-Fi Intel (AirportItlwm/itlwm)", wifi_var).pack(fill="x")
-    check(mac_card, "Injecteur GPU (Celeron 1000M)", injector_var).pack(fill="x")
+    label(mac_card, "Kexts décidés automatiquement (hardware détecté) :",
+          size=9, bold=True).pack(anchor="w", pady=(2, 2))
+    kext_list = tk.Frame(mac_card, bg=CARD)
+    kext_list.pack(fill="x")
+    disabled_vars: dict[str, tk.BooleanVar] = {}
 
     def current_macos() -> dict:
         for entry in MACOS_VERSIONS:
@@ -1942,10 +2094,29 @@ def run_gui(catalog: dict) -> int:
                 return entry
         return MACOS_VERSIONS[-1]
 
+    def refresh_kexts() -> None:
+        for child in kext_list.winfo_children():
+            child.destroy()
+        disabled_vars.clear()
+        decisions = decide_kexts(hw, current_macos())
+        if not decisions:
+            label(kext_list, "• aucun Acidanthera (Golden Gate : packs hao)",
+                  size=9, color=MUTED, wraplength=300).pack(anchor="w")
+            return
+        for d in decisions:
+            label(kext_list, f"• {d.line()}", size=9,
+                  wraplength=300).pack(anchor="w")
+            var = tk.BooleanVar(value=False)
+            disabled_vars[d.name] = var
+            check(kext_list, f"  avancé : désactiver {d.name}",
+                  var).pack(fill="x")
+
     def on_macos_change(*_args) -> None:
         macos_warn.configure(text=current_macos()["warning"])
+        refresh_kexts()
 
     macos_var.trace_add("write", on_macos_change)
+    refresh_kexts()
 
     # --- options (visibles, secondaires) ------------------------------
     opt_card = card(right, "OPTIONS EFI")
@@ -2089,10 +2260,10 @@ def run_gui(catalog: dict) -> int:
                     generate_efi(entry, hw, out_dir,
                                  log=lambda m: events.put(("log", m)),
                                  proposal=proposal, options=options,
-                                 macos=macos, with_kexts=bool(kexts_var.get()),
-                                 wifi=bool(wifi_var.get()),
-                                 injector=("celeron-1000m"
-                                           if injector_var.get() else None))
+                                 macos=macos, with_kexts=True,
+                                 disabled_kexts=[n for n, v in
+                                                 disabled_vars.items()
+                                                 if v.get()])
                     events.put(("done",
                                 "EFI de base générée.\nRappel : ce n'est pas "
                                 "macOS 27 installé, et seule la cible "
@@ -2185,14 +2356,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--download-basesystem", action="store_true",
                         help="télécharge BaseSystem.dmg depuis Apple "
                              "(macrecovery) pour --macos, dans --out")
-    parser.add_argument("--kexts", action="store_true",
-                        help="télécharge et injecte les kexts Acidanthera "
-                             "assortis à --macos dans l'EFI générée")
+    parser.add_argument("--kexts", dest="kexts", action="store_true",
+                        default=True,
+                        help="kexts automatiques selon hardware détecté "
+                             "(défaut, accepté pour compatibilité)")
+    parser.add_argument("--no-kexts", dest="kexts", action="store_false",
+                        help="ne pas installer de kexts Acidanthera/injecteur")
+    parser.add_argument("--disable-kext", action="append", default=[],
+                        metavar="NOM",
+                        help="AVANCÉ : retirer un kext décidé "
+                             "automatiquement (répétable)")
     parser.add_argument("--wifi", action="store_true",
-                        help="avec --kexts : kext Wi-Fi Intel assorti")
+                        help="forcer le kext Wi-Fi Intel (sinon automatique "
+                             "si Wi-Fi Intel détecté)")
     parser.add_argument("--injector", choices=["gpu", "none"], default=None,
-                        help="génère un injecteur kext codeless "
-                             "(gpu = Celeron 1000M Intel HD sans numéro)")
+                        help="gpu = forcer l'injecteur codeless, none = le "
+                             "désactiver (sinon automatique si GPU sans "
+                             "kext dédié, ex. Celeron 1000M)")
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
     parser.add_argument("--verbose", action="store_true", default=None,
                         help="boot verbose (-v dans boot-args)")
@@ -2303,9 +2483,16 @@ def main(argv: list[str] | None = None) -> int:
     print(proposal.decision_line())
     print(f"macOS cible : {macos_label(macos)} — {macos['warning']}")
     if args.kexts:
-        names = ", ".join(k["name"] + " " + k["version"]
-                          for k in kexts_for_macos(macos, wifi=args.wifi))
-        print(f"Kexts assortis : {names or 'aucun (packs hao)'}")
+        for d in decide_kexts(hw, macos, disabled=args.disable_kext,
+                              force_wifi=args.wifi,
+                              force_injector=(args.injector == "gpu")):
+            if args.injector == "none" and d.injector:
+                continue
+            print(f"Kext décidé automatiquement : {d.line()}")
+        if macos["id"].startswith("27"):
+            print("Kexts : aucun Acidanthera (Golden Gate = packs hao).")
+    else:
+        print("Kexts : désactivés (--no-kexts).")
     if proposal.justification:
         print(f"Justification : {proposal.justification}")
     if proposal.warning:
@@ -2332,7 +2519,9 @@ def main(argv: list[str] | None = None) -> int:
         generate_efi(entry, hw, out_dir, proposal=proposal, options=options,
                      macos=macos, with_kexts=args.kexts, wifi=args.wifi,
                      injector=("celeron-1000m" if args.injector == "gpu"
-                               else None))
+                               else "none" if args.injector == "none"
+                               else None),
+                     disabled_kexts=args.disable_kext)
     except Exception as exc:
         print(f"ERREUR : {exc}", file=sys.stderr)
         return 1

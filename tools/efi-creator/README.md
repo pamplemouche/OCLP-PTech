@@ -159,7 +159,7 @@ l'image finale sous Windows ; elle prépare tout le reste.
 - Workflow `.github/workflows/efi-creator-windows.yml` : build sur
   runner Windows, smoke tests, artifact exe + sha256.
 
-## Version macOS, BaseSystem, kexts, injecteur (v0.5.0)
+## Version macOS, BaseSystem, kexts automatiques, injecteur (v0.5.1)
 
 Carte « VERSION macOS » dans la GUI, `--macos` en CLI :
 13.7 Ventura, 14.8 Sonoma, 15.7 Sequoia, 26.7 Tahoe (dernier
@@ -176,7 +176,18 @@ Intel natif), 27.2.1 Golden Gate (expérimental, route hao).
   l'installation télécharge ensuite le système. Golden Gate 27
   n'a pas de BaseSystem Intel (recovery arm64e) : refus explicite,
   route `--prepare`/hao. Aucune redistribution.
-- **Kexts assortis** (`--kexts`, `--wifi`) : Acidanthera épinglés
+- **Kexts automatiques selon le hardware détecté** (défaut, GUI
+  et CLI ; `--no-kexts` pour couper, `--disable-kext NOM`
+  répétable en override avancé, `--kexts`/`--wifi`/`--injector`
+  restent acceptés en forçage) : base Lilu/VirtualSMC/
+  WhateverGreen toujours, AppleALC si audio détecté (WMI
+  `Win32_SoundDevice`) et macOS compatible, IntelMausi si
+  Ethernet Intel détecté, AirportItlwm/itlwm si Wi-Fi Intel
+  détecté (`Win32_NetworkAdapter` physiques), injecteur GPU si
+  GPU sans kext dédié. Justification affichée par kext
+  (« Wi-Fi Intel détecté → AirportItlwm »). Audio/réseau
+  inconnus : choix prudent AppleALC + IntelMausi (inertes si
+  incompatibles), jamais de Wi-Fi deviné. Acidanthera épinglés
   téléchargés depuis leurs releases GitHub officielles (asset
   résolu via l'API du tag, jamais deviné) — Lilu 1.7.2,
   VirtualSMC 1.3.8, WhateverGreen 1.7.1, AppleALC 1.9.8
@@ -187,7 +198,7 @@ Intel natif), 27.2.1 Golden Gate (expérimental, route hao).
   toujours premier. USB : mapper ses ports sur la machine
   réelle (USBToolBox/UTBMap), USBInjectAll obsolète non fourni.
   Golden Gate : kexts des packs hao, sélection non appliquée.
-- **Injecteur kext codeless** (`--injector gpu`) : si le hardware
+- **Injecteur kext codeless automatique** : si le hardware
   n'a pas de kext dédié, l'app crée `PTechIntelHDInjector.kext`
   (Info.plist seul, aucun code) depuis une base : matching PCI
   device-id, spoof vers un device-id supporté, propriétés
