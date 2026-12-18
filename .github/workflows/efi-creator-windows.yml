@@ -54,6 +54,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "--model MacBookPro9,2 --dry-run a échoué" }
           & $exe --prepare --dry-run --model MacBookPro9,2 --out "$env:RUNNER_TEMP\PTech-kit"
           if ($LASTEXITCODE -ne 0) { throw "--prepare --dry-run a échoué" }
+          # Génération EFI complète réelle (télécharge OpenCore/OCLP/hao) :
+          # c'est elle qui aurait attrapé le bug curses de la v0.3.0.
+          & $exe --model MacBookPro9,2 --verbose --out "$env:RUNNER_TEMP\PTech-efi"
+          if ($LASTEXITCODE -ne 0) { throw "génération EFI complète a échoué" }
+          if (-not (Test-Path "$env:RUNNER_TEMP\PTech-efi\esp\EFI\OC\config.plist")) { throw "config.plist absent après génération" }
+          Get-ChildItem -Recurse "$env:RUNNER_TEMP\PTech-efi" | Select-Object -First 20 FullName
 
       - name: Hash de l'exe
         shell: pwsh
