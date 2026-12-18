@@ -24,7 +24,8 @@ from ..wx_gui import (
     gui_main_menu,
     gui_support,
     gui_download,
-    gui_macos_installer_flash
+    gui_macos_installer_flash,
+    gui_golden_gate
 )
 from ..support import (
     macos_installer_handler,
@@ -105,8 +106,16 @@ class macOSInstallerDownloadFrame(wx.Frame):
         existing_button.Centre(wx.HORIZONTAL)
 
 
+        # Button: Golden Gate (experimental) - pas d'installation
+        # classique, uniquement la configuration (image preconstuite).
+        golden_button = gui_golden_gate.add_golden_gate_button(
+            frame, self.constants,
+            pos=(-1, existing_button.GetPosition()[1] + existing_button.GetSize()[1] + 12),
+            size=(220, 30))
+        golden_button.Centre(wx.HORIZONTAL)
+
         # Button: Return to Main Menu
-        return_button = wx.Button(frame, label=self.trans["Return to Main Menu"], pos=(-1, existing_button.GetPosition()[1] + existing_button.GetSize()[1] + 12), size=(150, 30))
+        return_button = wx.Button(frame, label=self.trans["Return to Main Menu"], pos=(-1, golden_button.GetPosition()[1] + golden_button.GetSize()[1] + 12), size=(150, 30))
         return_button.Bind(wx.EVT_BUTTON, self.on_return)
         return_button.Centre(wx.HORIZONTAL)
 
