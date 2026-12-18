@@ -1,0 +1,72 @@
+name: Golden Gate — PTech EFI Creator (Windows .exe)
+
+# Construit PTech-EFI-Creator.exe sur runner Windows et le publie en
+# artifact avec son sha256. Smoke tests : --help, --list-models,
+# --detect --dry-run (détection CIM du runner, génération exclue).
+# Aucun binaire Apple dans l'artifact : l'exe télécharge OpenCore,
+# OCLP et hao épinglés chez l'utilisateur, sha256 vérifiés.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "tools/efi-creator/**"
+      - ".github/workflows/efi-creator-windows.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-exe:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Tests unitaires
+        run: python -m unittest discover -s tools/efi-creator/tests -v
+
+      - name: Installer PyInstaller et packaging
+        run: python -m pip install pyinstaller packaging
+
+      - name: Construire l'exe
+        run: python tools/efi-creator/build_exe.py
+
+      - name: Smoke tests de l'exe
+        shell: pwsh
+        run: |
+          $exe = "tools/efi-creator/dist/PTech-EFI-Creator.exe"
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) { throw "--help a échoué" }
+          & $exe --list-models
+          if ($LASTEXITCODE -ne 0) { throw "--list-models a échoué" }
+          & $exe --detect --dry-run
+          # --detect peut sortir en 2 sur un runner non-Mac sans cible
+          # proposée : c'est le comportement honnête, pas un échec.
+          if ($LASTEXITCODE -notin 0,2) { throw "--detect --dry-run a échoué" }
+          & $exe --model MacBookPro9,2 --dry-run
+          if ($LASTEXITCODE -ne 0) { throw "--model MacBookPro9,2 --dry-run a échoué" }
+
+      - name: Hash de l'exe
+        shell: pwsh
+        run: |
+          $exe = "tools/efi-creator/dist/PTech-EFI-Creator.exe"
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  PTech-EFI-Creator.exe" | Tee-Object tools/efi-creator/dist/PTech-EFI-Creator.exe.sha256
+          Get-Item $exe | Select-Object Name, Length
+
+      - name: Publier l'exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: PTech-EFI-Creator
+          path: |
+            tools/efi-creator/dist/PTech-EFI-Creator.exe
+            tools/efi-creator/dist/PTech-EFI-Creator.exe.sha256
+          if-no-files-found: error
+          retention-days: 30

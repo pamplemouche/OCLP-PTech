@@ -15,8 +15,8 @@ name: Golden Gate — EFI de base (mbp92)
 #   généré est remplacé par celui de la release OpenCore fournie.
 # - Source OCLP épinglée par hao : dortania/OpenCore-Legacy-Patcher
 #   @ e2107e05d9ce574e9ac3fd8b223e20a2edb7ba53 (docs/inputs.md).
-# - OpenCore 1.0.5 RELEASE, sha256 relevé dans docs/inputs.md :
-#   2608743afe81001114a85b6fba6555edbc43813b82538e1f70220aeb0662d8be
+# - OpenCore 1.0.8 RELEASE, sha256 digest de la release GitHub acidanthera (hao épinglait 1.0.5, bump demandé par Noam) :
+#   2011e8b7216ecb2645d97ea710df965947edd406846e92050b9bc4190be6d27b
 # - --site : site-packages OCLP construit par release/python-site
 #   (wheels PyPI épinglées, rows python_site_*). Les wheels vivent
 #   sous store/packages/pypi/ côté hao : leur récupération en CI
@@ -40,8 +40,8 @@ permissions:
 
 env:
   OCLP_REVISION: e2107e05d9ce574e9ac3fd8b223e20a2edb7ba53
-  OPENCORE_VERSION: "1.0.5"
-  OPENCORE_SHA256: 2608743afe81001114a85b6fba6555edbc43813b82538e1f70220aeb0662d8be
+  OPENCORE_VERSION: "1.0.8"
+  OPENCORE_SHA256: 2011e8b7216ecb2645d97ea710df965947edd406846e92050b9bc4190be6d27b
 
 jobs:
   efi:
