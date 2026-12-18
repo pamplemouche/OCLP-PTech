@@ -106,3 +106,14 @@ Sans profil matériel capturé sur le vrai Mac, une cible reste
 - Squelette, pins, cibles de référence, rows, validateurs : ici.
 - Suite : plan sec hao, EFI de base en CI, runtime compilé en CI,
   kit testable. Détail : `docs/golden-gate/integration-hao.md`.
+
+## Interface OCLP
+
+L'interface mythique d'OCLP est conservée. Le bouton « Golden Gate
+(expérimental) » (`oclp_r/wx_gui/gui_golden_gate.py`,
+`add_golden_gate_button(parent, constants)` à poser dans le menu
+principal, déjà branché dans la fenêtre installeur) ouvre une fenêtre
+concise : pas d'installation classique, uniquement la configuration
+(image préconstruite, disque cible externe, 3 pièces Apple vérifiées,
+EFI, restauration, boot picker). Aucune écriture disque depuis la
+fenêtre : la restauration exige la confirmation explicite du disque.
