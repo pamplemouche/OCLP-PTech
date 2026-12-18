@@ -42,3 +42,103 @@ class GoldenGateLogicTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PreflightResumeTests(unittest.TestCase):
+    def test_parse_pmset_and_diskutil(self):
+        self.assertEqual(
+            gg.parse_pmset("Now drawing from 'AC Power'\n -InternalBattery-0 87%"),
+            {"ac": True, "percent": 87})
+        self.assertFalse(gg.parse_pmset(
+            "Now drawing from 'Battery Power'\n 42%")["ac"])
+        disks = gg.parse_diskutil_external(
+            "/dev/disk0 (internal, physical):\n"
+            "/dev/disk2 (external, physical):\n"
+            "   0:      GUID_partition_scheme                        *500.1 GB\n")
+        self.assertEqual(len(disks), 1)
+        self.assertIn("/dev/disk2", disks[0])
+
+    def test_session_resume_visible_and_eta(self):
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            cache = Path(d)
+            row = gg.load_rows()["installer"]
+            (cache / "InstallAssistant.pkg.part.json").write_text(json.dumps(
+                {"size": row["size"], "done": list(range(100))}))
+            state = gg.session_state(cache)
+            piece = [p for p in state["pieces"]
+                     if p["id"] == "installer"][0]
+            self.assertEqual(piece["state"], "partial")
+            self.assertEqual(piece["done"], 100 * 8 * 1024 * 1024)
+            self.assertTrue(state["resumable"])
+            self.assertGreater(state["eta_seconds"], 0)
+            self.assertAlmostEqual(state["saved_vs_full_ipsw"] / 1e9,
+                                   6.27, delta=0.01)
+
+    def test_cached_verified_skipped_instantly(self):
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            cache = Path(d)
+            row = gg.load_rows()["oclp_support"]
+            f = cache / row["file"]
+            f.write_bytes(b"x" * 10)
+            Path(str(f) + ".verified.json").write_text(json.dumps(
+                {"size": 10, "sha256": row["sha256"]}))
+            piece = gg.piece_status({**row, "size": 10}, cache)
+            self.assertEqual(piece["state"], "cached")
+            self.assertEqual(piece["percent"], 100.0)
+
+    def test_preflight_instant_no_disk_write(self):
+        import tempfile
+        def runner(cmd):
+            if cmd[0] == "pmset":
+                return "Now drawing from 'AC Power'\n 90%"
+            return ("/dev/disk2 (external, physical):\n"
+                    "   0: GUID_partition_scheme *500.1 GB\n")
+        with tempfile.TemporaryDirectory() as d:
+            checks = gg.preflight("MacBookPro9,2", cache=Path(d),
+                                  runner=runner)
+            by_name = {c["name"]: c for c in checks}
+            self.assertTrue(by_name["modèle"]["ok"])
+            self.assertTrue(by_name["disque externe"]["ok"])
+            self.assertTrue(by_name["alimentation"]["ok"])
+            self.assertIn("reste", by_name["reprise"]["detail"])
+            self.assertEqual(list(Path(d).iterdir()), [])  # zéro écriture
+
+    def test_format_eta_bytes(self):
+        self.assertEqual(gg.format_eta(31 * 60), "31 min 00 s")
+        self.assertIn("Go", gg.format_bytes(19_330_000_000))
+
+    def test_engine_parallel_manual_and_log(self):
+        import tempfile, threading
+        barrier = threading.Barrier(3, timeout=5)
+        seen = []
+
+        class FakeFast:
+            @staticmethod
+            def download(url, path, **kw):
+                barrier.wait()  # prouve le lancement ensemble
+                kw["progress"](kw["size"] or 1, kw["size"] or 1)
+                return path
+
+        class FakeRanged:
+            @staticmethod
+            def download_wanted(url, out_dir, **kw):
+                barrier.wait()
+                kw["progress"](gg.IPSW_PARTIAL_BYTES,
+                               gg.IPSW_PARTIAL_BYTES)
+                return {}
+
+        original = gg._load_golden_module
+        gg._load_golden_module = lambda name, golden_dir=gg.GOLDEN_DIR: \
+            FakeFast if name == "fast_fetch" else FakeRanged
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                engine = gg.DownloadEngine(cache=Path(d),
+                                           log=seen.append)
+                results = engine.run()
+        finally:
+            gg._load_golden_module = original
+        self.assertEqual(results["kdk"], "manual")
+        self.assertEqual(results["opencore"], "manual")
+        self.assertTrue(any("IPSW partiel" in m for m in seen))

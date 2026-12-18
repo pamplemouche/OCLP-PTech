@@ -15,8 +15,17 @@ dans golden/ (bootstrap, verify_inputs) avec confirmation explicite.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 try:
@@ -62,6 +71,11 @@ TEXTS = {
         "proven": "Cible prouvée (bureau atteint par le projet hao)",
         "untested": "Cible non testée : prudence, résultat non garanti",
         "unknown": "Modèle sans cible Golden Gate connue",
+        "download": "Télécharger / Reprendre",
+        "pause": "Pause (reprendre plus tard)",
+        "preflight": "Vérifications instantanées",
+        "cache_only": "Téléchargements dans le cache uniquement : "
+                      "aucun disque effacé sans confirmation explicite.",
     },
     "en": {
         "title": "Golden Gate — macOS 27 (experimental)",
@@ -93,6 +107,11 @@ TEXTS = {
         "proven": "Proven target (desktop reached by the hao project)",
         "untested": "Untested target: caution, result not guaranteed",
         "unknown": "Model with no known Golden Gate target",
+        "download": "Download / Resume",
+        "pause": "Pause (resume later)",
+        "preflight": "Instant checks",
+        "cache_only": "Downloads go to the cache only: no disk is "
+                      "erased without explicit confirmation.",
     },
 }
 
@@ -168,6 +187,333 @@ def detected_model(constants) -> str | None:
             return str(value)
     return None
 
+# ------------------------------------------------------------------
+# Temps gagné: préflight instantané, reprise visible, téléchargements
+# parallèles (fast_fetch 8 connexions + IPSW partiel ranged_ipsw,
+# 19,33 Go au lieu de 25,60), cache vérifié sauté, anti-veille.
+# Écritures limitées au cache; aucun disque touché ici.
+# ------------------------------------------------------------------
+CACHE_DIR = Path(os.environ.get(
+    "PTECH_CACHE", Path.home() / "PTech-GoldenGate-cache"))
+REQUIRED_WORKSPACE = 160_000_000_000
+IPSW_PARTIAL_BYTES = 19_330_000_000   # mesuré 26B131, 4 membres utiles
+IPSW_FULL_BYTES = 25_595_954_706
+MEASURED_MB_S = 20                    # débit mesuré sur le Mac de test
+DOWNLOAD_PLAN = ("ipsw_27_0", "installer", "oclp_support", "kdk",
+                 "opencore")
+
+
+def format_bytes(n):
+    if n is None:
+        return "?"
+    for unit, div in (("Go", 1e9), ("Mo", 1e6), ("Ko", 1e3)):
+        if abs(n) >= div:
+            return f"{n / div:.1f} {unit}".replace(".", ",")
+    return f"{int(n)} o"
+
+
+def format_eta(seconds):
+    if seconds is None or seconds != seconds or seconds == float("inf"):
+        return "?"
+    seconds = int(round(seconds))
+    if seconds < 60:
+        return f"{seconds} s"
+    if seconds < 3600:
+        return f"{seconds // 60} min {seconds % 60:02d} s"
+    return f"{seconds // 3600} h {seconds % 3600 // 60:02d} min"
+
+
+def load_rows(golden_dir: Path = GOLDEN_DIR) -> dict:
+    return {r.get("id"): r
+            for r in _load_json(golden_dir / "inputs.json").get("rows", [])}
+
+
+def _part_done_bytes(path: Path, total, chunk=8 * 1024 * 1024):
+    try:
+        state = json.loads(Path(str(path) + ".part.json")
+                           .read_text(encoding="utf-8"))
+        if total is None or state.get("size", state.get("csize")) == total:
+            return min(total or 0, len(state.get("done", [])) * chunk)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def piece_status(row: dict, cache: Path = CACHE_DIR) -> dict:
+    """État d'une pièce sans réseau ni hash (instantané)."""
+    pid, total = row.get("id"), row.get("size")
+    if pid == "ipsw_27_0":
+        total = IPSW_PARTIAL_BYTES
+        members = cache / "ipsw-members"
+        done = 0
+        if members.is_dir():
+            for f in members.iterdir():
+                if f.suffix in (".dmg", ".img") and \
+                        Path(str(f) + ".verified.json").exists():
+                    done += f.stat().st_size
+                elif f.name.endswith(".part.json"):
+                    try:
+                        st = json.loads(f.read_text(encoding="utf-8"))
+                        done += min(st.get("csize", 0),
+                                    len(st.get("done", []))
+                                    * 8 * 1024 * 1024)
+                    except (OSError, ValueError):
+                        pass
+        done = min(done, total)
+    elif not row.get("url") or not row.get("file"):
+        return {"id": pid, "state": "manual", "done": 0, "total": total,
+                "percent": 0.0,
+                "detail": row.get("url_note", "à résoudre au build")}
+    elif pid == "opencore":
+        return {"id": pid, "state": "manual", "done": 0, "total": total,
+                "percent": 0.0,
+                "detail": "asset RELEASE résolu au build"}
+    else:
+        path = cache / row["file"]
+        if path.exists() and (total is None
+                              or path.stat().st_size == total) and \
+                Path(str(path) + ".verified.json").exists():
+            done = total or path.stat().st_size
+        else:
+            done = _part_done_bytes(path, total)
+    state = "cached" if total and done >= total else \
+        "partial" if done else "missing"
+    return {"id": pid, "state": state, "done": done, "total": total,
+            "percent": 100.0 * done / total if total else 0.0,
+            "detail": {"cached": "cache vérifié, sauté",
+                       "partial": "reprise possible",
+                       "missing": "à télécharger"}[state]}
+
+
+def session_state(cache: Path = CACHE_DIR,
+                  golden_dir: Path = GOLDEN_DIR,
+                  mb_per_s: float = MEASURED_MB_S) -> dict:
+    """Reprise visible dès l'ouverture: fait, restant, ETA à 20 Mo/s."""
+    rows = load_rows(golden_dir)
+    pieces = [piece_status(rows[i], cache)
+              for i in DOWNLOAD_PLAN if i in rows]
+    done = sum(p["done"] for p in pieces)
+    total = sum(p["total"] or 0 for p in pieces)
+    remaining = max(0, total - done)
+    return {"pieces": pieces, "done": done, "total": total,
+            "remaining": remaining,
+            "percent": 100.0 * done / total if total else 0.0,
+            "eta_seconds": remaining / (mb_per_s * 1e6),
+            "resumable": any(p["state"] == "partial" for p in pieces),
+            "saved_vs_full_ipsw": IPSW_FULL_BYTES - IPSW_PARTIAL_BYTES}
+
+
+def parse_pmset(text: str) -> dict:
+    """Sortie `pmset -g batt`: secteur ou batterie + pourcentage."""
+    pct = re.search(r"(\d+)%", text or "")
+    return {"ac": "AC Power" in (text or ""),
+            "percent": int(pct.group(1)) if pct else None}
+
+
+def parse_diskutil_external(text: str) -> list:
+    """Disques externes physiques depuis `diskutil list`."""
+    disks = []
+    for line in (text or "").splitlines():
+        m = re.match(r"(/dev/disk\d+)\s+\(external, physical\):", line)
+        if m:
+            disks.append(m.group(1))
+        elif disks and line.strip().startswith("0:"):
+            disks[-1] += " — " + " ".join(line.split()[1:4])
+    return disks
+
+
+def _run(cmd, runner):
+    try:
+        return runner(cmd)
+    except Exception:
+        return ""
+
+
+def preflight(model, cache: Path = CACHE_DIR,
+              golden_dir: Path = GOLDEN_DIR, runner=None) -> list:
+    """Vérifications instantanées, sans réseau ni hash complet.
+
+    runner(cmd)->str injectable pour les tests; par défaut subprocess
+    en lecture seule (pmset/diskutil). Aucune écriture disque."""
+    if runner is None:
+        def runner(cmd):
+            return subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=10).stdout
+    checks = []
+    decision = decide_target(model, golden_dir)
+    checks.append({"name": "modèle", "ok": decision["known"],
+                   "blocking": True,
+                   "detail": f"{model or '?'} → "
+                             f"{decision['target'] or 'aucune cible'}"})
+    probe = cache
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    free = shutil.disk_usage(probe).free
+    checks.append({"name": "espace libre", "ok": free >= REQUIRED_WORKSPACE,
+                   "blocking": False,
+                   "detail": f"{format_bytes(free)} libres, "
+                             f"~{format_bytes(REQUIRED_WORKSPACE)} requis"})
+    disks = parse_diskutil_external(
+        _run(["diskutil", "list"], runner)) if sys.platform == "darwin" \
+        or runner is not None else []
+    checks.append({"name": "disque externe", "ok": bool(disks),
+                   "blocking": False,
+                   "detail": ", ".join(disks) if disks else
+                   "aucun détecté (à brancher avant restauration)"})
+    power = parse_pmset(_run(["pmset", "-g", "batt"], runner))
+    checks.append({"name": "alimentation",
+                   "ok": power["ac"] or (power["percent"] or 0) >= 50,
+                   "blocking": False,
+                   "detail": "secteur" if power["ac"] else
+                   f"batterie {power['percent']} % — brancher le secteur"})
+    checks.append({"name": "anti-veille",
+                   "ok": shutil.which("caffeinate") is not None,
+                   "blocking": False,
+                   "detail": "caffeinate pendant les téléchargements"
+                   if shutil.which("caffeinate") else "caffeinate absent"})
+    state = session_state(cache, golden_dir)
+    checks.append({"name": "reprise", "ok": True, "blocking": False,
+                   "detail": f"{state['percent']:.0f} % déjà là, "
+                             f"reste {format_bytes(state['remaining'])} "
+                             f"(~{format_eta(state['eta_seconds'])} "
+                             f"à {MEASURED_MB_S} Mo/s)"})
+    return checks
+
+
+class AntiSleep:
+    """caffeinate -dimsu pendant le travail; rien sur non-macOS."""
+
+    def __init__(self):
+        self.proc = None
+
+    def start(self):
+        if sys.platform == "darwin" and shutil.which("caffeinate"):
+            self.proc = subprocess.Popen(["caffeinate", "-dimsu"])
+        return self
+
+    def stop(self):
+        if self.proc:
+            self.proc.terminate()
+            self.proc = None
+
+    __enter__ = start
+
+    def __exit__(self, *_exc):
+        self.stop()
+
+
+def _load_golden_module(name, golden_dir: Path = GOLDEN_DIR):
+    spec = importlib.util.spec_from_file_location(
+        f"ptech_golden_{name}", golden_dir / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class DownloadEngine:
+    """Étapes parallélisables lancées ensemble, cache uniquement.
+
+    IPSW partiel (4 membres en parallèle) + InstallAssistant Tahoe
+    (fast_fetch) + support OCLP en même temps; KDK/OpenCore signalés
+    manuels, jamais inventés. Pause = état conservé, reprise exacte.
+    """
+
+    def __init__(self, cache: Path = CACHE_DIR,
+                 golden_dir: Path = GOLDEN_DIR, log=print,
+                 progress=None):
+        self.cache, self.golden_dir = Path(cache), Path(golden_dir)
+        self.log, self.progress = log, progress
+        self.cancel = threading.Event()
+        self._per_piece, self._lock = {}, threading.Lock()
+        self._started = None
+        self._done_at_start = 0
+
+    def pause(self):
+        self.cancel.set()
+        self.log("Pause: état sauvé, reprise exacte au prochain lancement.")
+
+    def _report(self, pid, done, total):
+        with self._lock:
+            self._per_piece[pid] = (done, total)
+            done_all = sum(d for d, _t in self._per_piece.values())
+            total_all = sum(t or 0 for _d, t in self._per_piece.values())
+        if self.progress and total_all:
+            elapsed = max(0.1, time.monotonic() - self._started)
+            speed = max(0, done_all - self._done_at_start) / elapsed
+            eta = (total_all - done_all) / speed if speed > 0 else None
+            self.progress(done_all, total_all, speed, eta)
+        self._save_session()
+
+    def _save_session(self):
+        try:
+            self.cache.mkdir(parents=True, exist_ok=True)
+            (self.cache / "session.json").write_text(json.dumps(
+                {"pieces": {k: {"done": d, "total": t}
+                            for k, (d, t) in self._per_piece.items()},
+                 "updated": time.time()}), encoding="utf-8")
+        except OSError:
+            pass
+
+    def run(self) -> dict:
+        rows = load_rows(self.golden_dir)
+        state = session_state(self.cache, self.golden_dir)
+        self._done_at_start = state["done"]
+        self._started = time.monotonic()
+        for piece in state["pieces"]:
+            self._per_piece[piece["id"]] = (piece["done"],
+                                            piece["total"] or 0)
+            self.log(f"{piece['id']}: {piece['detail']} "
+                     f"({format_bytes(piece['done'])}/"
+                     f"{format_bytes(piece['total'])})")
+        self.log(f"IPSW partiel: {format_bytes(IPSW_PARTIAL_BYTES)} "
+                 f"au lieu de {format_bytes(IPSW_FULL_BYTES)} "
+                 f"(-{format_bytes(IPSW_FULL_BYTES - IPSW_PARTIAL_BYTES)})")
+        fast = _load_golden_module("fast_fetch", self.golden_dir)
+        ranged = _load_golden_module("ranged_ipsw", self.golden_dir)
+        self.cache.mkdir(parents=True, exist_ok=True)
+        results = {}
+
+        def ipsw():
+            row = rows["ipsw_27_0"]
+            return ranged.download_wanted(
+                row["url"], str(self.cache / "ipsw-members"),
+                progress=lambda d, t: self._report("ipsw_27_0", d, t),
+                cancel=self.cancel, log=self.log)
+
+        def whole(pid, connections):
+            row = rows[pid]
+            return fast.download(
+                row["url"], str(self.cache / row["file"]),
+                size=row.get("size"), sha256=row.get("sha256"),
+                connections=connections, log=self.log,
+                progress=lambda d, t, pid=pid: self._report(pid, d, t),
+                cancel=self.cancel)
+
+        jobs = {"ipsw_27_0": ipsw,
+                "installer": lambda: whole("installer", 4),
+                "oclp_support": lambda: whole("oclp_support", 1)}
+        with AntiSleep():
+            with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+                futures = {pool.submit(fn): pid
+                           for pid, fn in jobs.items()}
+                for future, pid in futures.items():
+                    try:
+                        results[pid] = future.result()
+                        self.log(f"{pid}: terminé/vérifié")
+                    except InterruptedError:
+                        results[pid] = "paused"
+                        self.log(f"{pid}: en pause, reprise possible")
+                    except Exception as exc:  # journal clair, pas de crash
+                        results[pid] = f"error: {exc}"
+                        self.log(f"{pid}: ERREUR {exc}")
+        for pid in ("kdk", "opencore"):
+            if pid in rows:
+                results[pid] = "manual"
+                self.log(f"{pid}: manuel — "
+                         f"{rows[pid].get('url_note', 'résolu au build')}")
+        self._save_session()
+        return results
+
 
 def add_golden_gate_button(parent, constants, pos=(-1, -1), size=(220, 30),
                            lang: str = "fr"):
@@ -236,20 +582,109 @@ class GoldenGateFrame:
             line.Wrap(420)
             y += line.GetSize()[1] + 3
 
+        # Préflight instantané + reprise visible dès l'ouverture.
+        y += 10
+        self.engine = None
+        self._thread = None
+        checks = preflight(decision["model"])
+        head = wx.StaticText(self.frame, label=self.texts["preflight"],
+                             pos=(20, y))
+        head.SetFont(gui_support.font_factory(12, wx.FONTWEIGHT_BOLD))
+        y += head.GetSize()[1] + 4
+        for check in checks:
+            mark = "✓" if check["ok"] else "⚠"
+            line = wx.StaticText(
+                self.frame,
+                label=f"{mark} {check['name']} : {check['detail']}",
+                pos=(30, y), size=(410, -1))
+            line.Wrap(410)
+            y += line.GetSize()[1] + 2
+        state = session_state()
+        y += 6
+        self.gauge = wx.Gauge(self.frame, range=1000, pos=(20, y),
+                              size=(420, 18))
+        self.gauge.SetValue(int(state["percent"] * 10))
+        y += 22
+        self.status = wx.StaticText(
+            self.frame,
+            label=f"{state['percent']:.0f} % — reste "
+                  f"{format_bytes(state['remaining'])} "
+                  f"(~{format_eta(state['eta_seconds'])} "
+                  f"à {MEASURED_MB_S} Mo/s) · "
+                  + self.texts["cache_only"],
+            pos=(20, y), size=(420, -1))
+        self.status.Wrap(420)
+        y += self.status.GetSize()[1] + 6
+        self.log_box = wx.TextCtrl(
+            self.frame, pos=(20, y), size=(420, 110),
+            style=wx.TE_MULTILINE | wx.TE_READONLY)
+        y += 118
+
+        self.download_btn = wx.Button(
+            self.frame, label=self.texts["download"],
+            pos=(20, y), size=(205, 30))
+        self.download_btn.Bind(wx.EVT_BUTTON, self.on_download)
+        self.download_btn.Enable(bool(decision["known"]))
+        self.pause_btn = wx.Button(
+            self.frame, label=self.texts["pause"],
+            pos=(235, y), size=(205, 30))
+        self.pause_btn.Bind(wx.EVT_BUTTON, self.on_pause)
+        self.pause_btn.Enable(False)
+        y += 38
         start = wx.Button(self.frame, label=self.texts["start"],
-                          pos=(-1, y + 12), size=(220, 30))
+                          pos=(20, y), size=(205, 30))
         start.Bind(wx.EVT_BUTTON, self.on_start)
-        start.Centre(wx.HORIZONTAL)
         # Sans cible connue, on explique mais on ne lance rien.
         start.Enable(bool(decision["known"]))
-
         close = wx.Button(self.frame, label=self.texts["close"],
-                          pos=(-1, y + 50), size=(220, 30))
-        close.Bind(wx.EVT_BUTTON, lambda _e: self.frame.Close())
-        close.Centre(wx.HORIZONTAL)
+                          pos=(235, y), size=(205, 30))
+        close.Bind(wx.EVT_BUTTON, self.on_close)
 
-        self.frame.SetSize((-1, y + 100))
+        self.frame.SetSize((-1, y + 80))
         self.frame.ShowWindowModal()
+
+    # -- téléchargements: cache uniquement, thread + CallAfter -------
+    def _log(self, message):
+        logging.info("Golden Gate: %s", message)
+        wx.CallAfter(self.log_box.AppendText, str(message) + "\n")
+
+    def _progress(self, done, total, speed, eta):
+        def update():
+            self.gauge.SetValue(int(1000 * done / total) if total else 0)
+            self.status.SetLabel(
+                f"{100.0 * done / total if total else 0:.1f} % — "
+                f"{format_bytes(done)}/{format_bytes(total)} · "
+                f"{format_bytes(speed)}/s · reste {format_eta(eta)}")
+        wx.CallAfter(update)
+
+    def on_download(self, _event):
+        if self._thread and self._thread.is_alive():
+            return
+        self.constants.golden_gate_experimental = True
+        self.engine = DownloadEngine(log=self._log,
+                                     progress=self._progress)
+        self.download_btn.Enable(False)
+        self.pause_btn.Enable(True)
+
+        def work():
+            try:
+                results = self.engine.run()
+                self._log(f"Session terminée: {results}")
+            finally:
+                wx.CallAfter(self.download_btn.Enable, True)
+                wx.CallAfter(self.pause_btn.Enable, False)
+        self._thread = threading.Thread(target=work, daemon=True)
+        self._thread.start()
+
+    def on_pause(self, _event):
+        if self.engine:
+            self.engine.pause()
+
+    def on_close(self, _event):
+        # Fermer = pause propre: rien de téléchargé n'est perdu.
+        if self.engine and self._thread and self._thread.is_alive():
+            self.engine.pause()
+        self.frame.Close()
 
     def on_start(self, _event):
         """

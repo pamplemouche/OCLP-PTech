@@ -129,3 +129,148 @@ if __name__ == "__main__":
         {c: {"member": p, "bytes": rows[p][1]}
          for c, p in members.items()}, indent=1))
     print(f"Total utile: {total / 1e9:.3f} Go")
+
+
+# --- Téléchargement reprenable des membres (sessions de 30 min) ---
+# fetch_member ci-dessus charge tout en mémoire: inutilisable pour un
+# membre de 11 Go. Ici: chunks Range parallèles vers un .part, état
+# sauvé après chaque chunk, pause/reprise exacte, cache vérifié sauté.
+import json as _json
+import os as _os
+import threading as _threading
+from concurrent.futures import ThreadPoolExecutor as _Pool
+
+CHUNK = 8 * 1024 * 1024
+# Mesuré 26B131: somme des tailles compressées des 4 membres utiles.
+PARTIAL_BYTES_APPROX = 19_330_000_000
+
+
+def _member_done_bytes(out, csize):
+    """Octets déjà là pour un membre (état .part.json), sans réseau."""
+    if _os.path.exists(out + ".verified.json") and _os.path.exists(out):
+        return csize
+    try:
+        with open(out + ".part.json") as f:
+            state = _json.load(f)
+        if state.get("csize") == csize:
+            return min(csize, len(state.get("done", [])) * CHUNK)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def fetch_member_resumable(url, rows, name, out, progress=None,
+                           cancel=None, connections=2, log=print):
+    """Récupère un membre en chunks reprenables; saute si vérifié.
+
+    progress(done_bytes, csize). cancel: threading.Event -> pause
+    propre (InterruptedError, état conservé)."""
+    method, csize, usize, off = rows[name]
+    if _os.path.exists(out) and _os.path.getsize(out) == usize and \
+            _os.path.exists(out + ".verified.json"):
+        log(f"cache vérifié, sauté: {_os.path.basename(out)}")
+        if progress:
+            progress(csize, csize)
+        return out
+    hdr = _range(url, off, off + 29)
+    nlen, elen = struct.unpack("<HH", hdr[26:30])
+    base = off + 30 + nlen + elen
+    part = out + ".part"
+    _os.makedirs(_os.path.dirname(out) or ".", exist_ok=True)
+    if not _os.path.exists(part) or _os.path.getsize(part) != csize:
+        with open(part, "wb") as f:
+            f.truncate(csize)
+        done = set()
+    else:
+        try:
+            with open(out + ".part.json") as f:
+                state = _json.load(f)
+            done = set(state.get("done", [])) \
+                if state.get("csize") == csize else set()
+        except (OSError, ValueError):
+            done = set()
+    total = (csize + CHUNK - 1) // CHUNK
+    lock = _threading.Lock()
+    if done:
+        log(f"reprise {_os.path.basename(out)}: "
+            f"{len(done)}/{total} chunks déjà là")
+    if progress:
+        progress(min(csize, len(done) * CHUNK), csize)
+
+    def save():
+        with lock:
+            tmp = out + ".part.json.tmp"
+            with open(tmp, "w") as f:
+                _json.dump({"csize": csize, "done": sorted(done)}, f)
+            _os.replace(tmp, out + ".part.json")
+
+    def work(index):
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError("pause demandée, état conservé")
+        start = index * CHUNK
+        end = min(csize, start + CHUNK) - 1
+        data = _range(url, base + start, base + end)
+        if len(data) != end - start + 1:
+            raise IOError(f"{name} chunk {index}: taille inattendue")
+        with open(part, "r+b") as f:
+            f.seek(start)
+            f.write(data)
+        with lock:
+            done.add(index)
+        save()
+        if progress:
+            progress(min(csize, len(done) * CHUNK), csize)
+
+    with _Pool(max_workers=connections) as pool:
+        list(pool.map(work, [i for i in range(total) if i not in done]))
+    if method == 8:  # décompression en flux, jamais tout en mémoire
+        decomp = zlib.decompressobj(-15)
+        with open(part, "rb") as src, open(out, "wb") as dst:
+            for block in iter(lambda: src.read(1024 * 1024), b""):
+                dst.write(decomp.decompress(block))
+            dst.write(decomp.flush())
+        _os.remove(part)
+    elif method == 0:
+        _os.replace(part, out)
+    else:
+        raise IOError(f"Méthode zip non supportée: {method}")
+    if _os.path.getsize(out) != usize:
+        raise IOError(f"Taille inattendue pour {name}")
+    with open(out + ".verified.json", "w") as f:
+        _json.dump({"csize": csize, "usize": usize}, f)
+    try:
+        _os.remove(out + ".part.json")
+    except OSError:
+        pass
+    log(f"terminé: {_os.path.basename(out)}")
+    return out
+
+
+def download_wanted(url, out_dir, progress=None, cancel=None,
+                    log=print, rows=None, members=None):
+    """Les 4 membres utiles en parallèle (1 connexion chacun, 4 flux).
+
+    progress(done_bytes, total_bytes) agrégé. Retourne
+    {composant: chemin}. Ne télécharge que 19,33 Go, pas 25,60."""
+    rows = rows or central_directory(url)
+    members = members or wanted_members(url, rows)
+    total = sum(rows[p][1] for p in members.values())
+    per_member = {}
+    lock = _threading.Lock()
+    _os.makedirs(out_dir, exist_ok=True)
+
+    def one(comp):
+        path = members[comp]
+        out = _os.path.join(out_dir, _os.path.basename(path))
+
+        def report(done_bytes, _csize, comp=comp):
+            with lock:
+                per_member[comp] = done_bytes
+                if progress:
+                    progress(sum(per_member.values()), total)
+        return comp, fetch_member_resumable(
+            url, rows, path, out, progress=report, cancel=cancel,
+            connections=1, log=log)
+
+    with _Pool(max_workers=len(members)) as pool:
+        return dict(pool.map(one, list(members)))

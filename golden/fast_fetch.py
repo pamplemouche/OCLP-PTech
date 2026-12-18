@@ -33,13 +33,39 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def _verified_path(path):
+    return path + ".verified.json"
+
+
+def mark_verified(path, size, sha256):
+    """Marqueur écrit après vérification sha256: préflight instantané
+    ensuite, sans re-hasher des dizaines de Go à chaque ouverture."""
+    try:
+        with open(_verified_path(path), "w") as f:
+            json.dump({"size": size, "sha256": sha256}, f)
+    except OSError:
+        pass
+
+
 def cached_ok(path, size, sha256):
-    """Cache réutilisable: taille d'abord (rapide), hash ensuite."""
+    """Cache réutilisable: marqueur vérifié + taille (instantané),
+    sinon taille puis hash complet."""
     if not os.path.exists(path):
         return False
     if size is not None and os.path.getsize(path) != size:
         return False
-    return sha256 is None or sha256_file(path) == sha256
+    try:
+        with open(_verified_path(path)) as f:
+            mark = json.load(f)
+        if mark.get("size") == os.path.getsize(path) and \
+                (sha256 is None or mark.get("sha256") == sha256):
+            return True
+    except (OSError, ValueError):
+        pass
+    ok = sha256 is None or sha256_file(path) == sha256
+    if ok:
+        mark_verified(path, os.path.getsize(path), sha256)
+    return ok
 
 
 def _state_path(path):
@@ -83,10 +109,17 @@ def _fetch_chunk(url, part, index, size, chunk):
 
 
 def download(url, path, size=None, sha256=None,
-             connections=CONNECTIONS, chunk=CHUNK, log=print):
-    """Télécharge en parallèle, reprend, vérifie. Retourne le chemin."""
+             connections=CONNECTIONS, chunk=CHUNK, log=print,
+             progress=None, cancel=None):
+    """Télécharge en parallèle, reprend, vérifie. Retourne le chemin.
+
+    progress(done_bytes, total_bytes) à chaque chunk (reprise incluse);
+    cancel: threading.Event, lève InterruptedError en conservant l'état
+    (pause propre, reprise exacte au prochain lancement)."""
     if cached_ok(path, size, sha256):
-        log(f"cache OK, sauté: {os.path.basename(path)}")
+        log(f"cache vérifié, sauté: {os.path.basename(path)}")
+        if progress and size:
+            progress(size, size)
         return path
     if size is None:
         req = urllib.request.Request(url, method="HEAD")
@@ -105,17 +138,26 @@ def download(url, path, size=None, sha256=None,
         log(f"reprise: {len(done)}/{total} chunks déjà là")
     lock = threading.Lock()
 
+    def report():
+        if progress:
+            progress(min(size, len(done) * chunk), size)
+    report()
+
     def work(index):
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError("pause demandée, état conservé")
         _fetch_chunk(url, part, index, size, chunk)
         with lock:
             done.add(index)
         _save_state(path, size, done, lock)
+        report()
 
     with ThreadPoolExecutor(max_workers=connections) as pool:
         list(pool.map(work, todo))
     if sha256 is not None and sha256_file(part) != sha256:
         raise IOError(f"sha256 incorrect: {path} (part conservé)")
     os.replace(part, path)
+    mark_verified(path, size, sha256)
     try:
         os.remove(_state_path(path))
     except OSError:

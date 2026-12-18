@@ -117,3 +117,15 @@ concise : pas d'installation classique, uniquement la configuration
 (image préconstruite, disque cible externe, 3 pièces Apple vérifiées,
 EFI, restauration, boot picker). Aucune écriture disque depuis la
 fenêtre : la restauration exige la confirmation explicite du disque.
+
+La fenêtre fait gagner du temps dès l'ouverture : préflight instantané
+(modèle/cible, espace libre, disque externe, secteur/batterie,
+anti-veille caffeinate), reprise visible (%, restant, ETA à 20 Mo/s,
+cache vérifié sauté sans re-hash), et bouton Télécharger/Reprendre qui
+lance ensemble l'IPSW partiel `ranged_ipsw.py` (19,33 Go au lieu de
+25,60, membres reprenables par chunks), l'InstallAssistant Tahoe et le
+support OCLP via `fast_fetch.py` en parallèle, avec jauge, débit, ETA,
+journal et pause propre (état conservé, reprise exacte). Écritures
+limitées au cache `~/PTech-GoldenGate-cache` ; KDK et asset OpenCore
+restent signalés manuels, aucun disque effacé sans confirmation
+explicite de son identifiant.
