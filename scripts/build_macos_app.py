@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""Build OCLP-PTech.app like Dortania OCLP: PyInstaller + wxPython, Golden Gate included."""
+import os, subprocess, sys
+from pathlib import Path
+ROOT=Path(__file__).resolve().parents[1]
+ENTRIES=["OpenCore-Patcher-GUI.command","oclp_r/__main__.py","OpenCore-Patcher.py","main.py"]
+entry=next((ROOT/e for e in ENTRIES if (ROOT/e).exists()),None)
+if not entry: sys.exit(f"No GUI entry found among {ENTRIES}")
+# .command wrappers often exec python -m oclp_r; prefer module entry if present
+if entry.suffix==".command" and (ROOT/"oclp_r/__main__.py").exists(): entry=ROOT/"oclp_r/__main__.py"
+cmd=[sys.executable,"-m","PyInstaller","--noconfirm","--windowed","--name","OCLP-PTech",
+"--osx-bundle-identifier","com.pamplemouche.oclp-ptech",
+"--collect-all","wx","--hidden-import","oclp_r.wx_gui.gui_golden_gate"]
+for d in ["golden","payloads","oclp_r"]:
+    if (ROOT/d).exists(): cmd += ["--add-data",f"{ROOT/d}:{d}"]
+for f in ["requirements.txt","payloads.dmg"]:
+    if (ROOT/f).exists(): cmd += ["--add-data",f"{ROOT/f}:."]
+cmd.append(str(entry))
+print("+"," ".join(cmd)); subprocess.check_call(cmd,cwd=ROOT)
+app=ROOT/"dist/OCLP-PTech.app"
+assert (app/"Contents/MacOS/OCLP-PTech").exists(), "app binary missing"
+# ad-hoc sign so Gatekeeper right-click Open works; no Apple binaries added
+subprocess.check_call(["codesign","--force","--deep","--sign","-",str(app)])
+print(app)
