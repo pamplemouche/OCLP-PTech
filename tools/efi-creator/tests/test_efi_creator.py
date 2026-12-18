@@ -334,3 +334,154 @@ class TestDecisionAutomatique(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestStubsBuilder(unittest.TestCase):
+    """Régression échec Windows : import objc dans build-efi.py."""
+
+    def test_stubs_generes_et_importables(self):
+        import importlib
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = ec.ensure_builder_stubs(Path(tmp), force_packaging=True)
+            for name in ("objc.py", "CoreFoundation.py", "Foundation.py",
+                         "py_sip_xnu.py", "PyObjCTools/__init__.py",
+                         "PyObjCTools/Conversion.py",
+                         "packaging/__init__.py", "packaging/version.py"):
+                self.assertTrue((stubs / name).is_file(), name)
+            sys.path.insert(0, str(stubs))
+            saved = {m: sys.modules.pop(m, None) for m in
+                     ("objc", "Foundation", "py_sip_xnu", "packaging",
+                      "packaging.version")}
+            try:
+                objc = importlib.import_module("objc")
+                self.assertIsNotNone(objc.quelque_chose().autre(1, x=2))
+                foundation = importlib.import_module("Foundation")
+                bundle = foundation.NSBundle.bundleWithIdentifier_("com.apple.framework.IOKit")
+                self.assertIsNotNone(bundle)
+                version = importlib.import_module("packaging.version")
+                self.assertLess(version.Version("26.7.3"), version.Version("27.2.1"))
+                self.assertEqual(version.parse("1.0.8"), version.Version("1.0.8"))
+                self.assertGreater(version.Version("2.0"), version.Version("1.9.9"))
+            finally:
+                sys.path.remove(str(stubs))
+                for name, module in saved.items():
+                    if module is not None:
+                        sys.modules[name] = module
+                    else:
+                        sys.modules.pop(name, None)
+
+    def test_environnement_builder_pythonpath(self):
+        env = ec.builder_environment(Path("/tmp/stubs-test"))
+        self.assertTrue(env["PYTHONPATH"].startswith("/tmp/stubs-test"))
+
+
+class TestOptionsEfi(unittest.TestCase):
+    def _esp(self, tmp, boot_args="keepsyms=1"):
+        import plistlib
+        esp = Path(tmp)
+        config = {
+            "UEFI": {"Drivers": [{"Path": "OpenRuntime.efi", "Enabled": True},
+                                  {"Path": "OpenCanopy.efi", "Enabled": True}]},
+            "Misc": {"Boot": {"ShowPicker": False, "Timeout": 0},
+                     "Debug": {"AppleDebug": False, "Target": 0},
+                     "Security": {"SecureBootModel": "Default", "ScanPolicy": 0}},
+            "NVRAM": {"Add": {"7C436110-AB2A-4BBB-A880-FE41995C9F82":
+                              {"boot-args": boot_args,
+                               "csr-active-config": b"\x00\x00\x00\x00"}}},
+        }
+        path = esp / "EFI" / "OC" / "config.plist"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(plistlib.dumps(config))
+        return esp, path
+
+    def test_verbose_sans_doublon_et_hideverbose(self):
+        import plistlib
+        with tempfile.TemporaryDirectory() as tmp:
+            esp, path = self._esp(tmp, boot_args="-v keepsyms=1")
+            ec.apply_efi_options(esp, ec.EfiOptions(verbose=True))
+            config = plistlib.loads(path.read_bytes())
+            args = config["NVRAM"]["Add"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"]["boot-args"]
+            self.assertEqual(args.split().count("-v"), 1)
+            for driver in config["UEFI"]["Drivers"]:
+                self.assertIs(driver["HideVerbose"], False)
+            ec.apply_efi_options(esp, ec.EfiOptions(verbose=False,
+                                                    hide_verbose=True))
+            config = plistlib.loads(path.read_bytes())
+            args = config["NVRAM"]["Add"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"]["boot-args"]
+            self.assertNotIn("-v", args.split())
+            for driver in config["UEFI"]["Drivers"]:
+                self.assertIs(driver["HideVerbose"], True)
+
+    def test_picker_debug_sip_scan(self):
+        import plistlib
+        with tempfile.TemporaryDirectory() as tmp:
+            esp, path = self._esp(tmp)
+            ec.apply_efi_options(esp, ec.EfiOptions(
+                debug=True, show_picker=True, picker_timeout=7,
+                sip="disabled", secure_boot_model="Disabled",
+                scan_policy="external"))
+            config = plistlib.loads(path.read_bytes())
+            self.assertTrue(config["Misc"]["Boot"]["ShowPicker"])
+            self.assertEqual(config["Misc"]["Boot"]["Timeout"], 7)
+            self.assertTrue(config["Misc"]["Debug"]["AppleDebug"])
+            self.assertEqual(config["Misc"]["Security"]["SecureBootModel"],
+                             "Disabled")
+            self.assertEqual(config["Misc"]["Security"]["ScanPolicy"],
+                             ec.SCAN_POLICIES["external"])
+            nvram = config["NVRAM"]["Add"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"]
+            self.assertIn("debug=0x100", nvram["boot-args"].split())
+            self.assertEqual(nvram["csr-active-config"],
+                             (0xFFF).to_bytes(4, "little"))
+
+    def test_defauts_ne_touchent_pas_au_builder(self):
+        import plistlib
+        with tempfile.TemporaryDirectory() as tmp:
+            esp, path = self._esp(tmp)
+            ec.apply_efi_options(esp)
+            config = plistlib.loads(path.read_bytes())
+            self.assertFalse(config["Misc"]["Boot"]["ShowPicker"])
+            self.assertEqual(config["Misc"]["Security"]["SecureBootModel"],
+                             "Default")
+
+    def test_strip_binaires_apple(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            esp = Path(tmp)
+            (esp / "EFI" / "APPLE" / "EXTENSIONS").mkdir(parents=True)
+            (esp / "EFI" / "APPLE" / "EXTENSIONS" / "Firmware.scap").write_bytes(b"x")
+            (esp / "EFI" / "APPLE" / "FIRMWARE").mkdir(parents=True)
+            (esp / "EFI" / "APPLE" / "FIRMWARE" / "boot.efi").write_bytes(b"x")
+            (esp / "System" / "Library" / "CoreServices").mkdir(parents=True)
+            (esp / "System" / "Library" / "CoreServices" / "boot.efi").write_bytes(b"x")
+            (esp / "EFI" / "BOOT").mkdir(parents=True)
+            (esp / "EFI" / "BOOT" / "BOOTx64.efi").write_bytes(b"x")
+            removed = ec.strip_apple_binaries(esp)
+            self.assertEqual(len(removed), 2)
+            self.assertFalse((esp / "EFI" / "APPLE").exists())
+            self.assertFalse((esp / "System").exists())
+            self.assertTrue((esp / "EFI" / "BOOT" / "BOOTx64.efi").is_file())
+            ec.check_no_apple_boot_efi(esp)
+
+    def test_cli_options(self):
+        args = ec.build_parser().parse_args(
+            ["--verbose", "--debug", "--show-picker", "--picker-timeout", "9",
+             "--sip", "partial", "--secure-boot-model", "Disabled",
+             "--scan-policy", "internal", "--hide-verbose"])
+        options = ec.options_from_args(args)
+        self.assertTrue(options.verbose)
+        self.assertTrue(options.debug)
+        self.assertTrue(options.show_picker)
+        self.assertEqual(options.picker_timeout, 9)
+        self.assertEqual(options.sip, "partial")
+        self.assertEqual(options.secure_boot_model, "Disabled")
+        self.assertEqual(options.scan_policy, "internal")
+        self.assertTrue(options.hide_verbose)
+        defaults = ec.options_from_args(ec.build_parser().parse_args([]))
+        self.assertIsNone(defaults.verbose)
+        self.assertIsNone(defaults.show_picker)
+        self.assertEqual(defaults.sip, "unchanged")
+        no_picker = ec.options_from_args(
+            ec.build_parser().parse_args(["--no-picker", "--no-verbose"]))
+        self.assertFalse(no_picker.show_picker)
+        self.assertFalse(no_picker.verbose)
+        with self.assertRaises(ValueError):
+            ec.EfiOptions(picker_timeout=9999).validate()

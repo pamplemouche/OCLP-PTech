@@ -7,11 +7,14 @@ en kit prêt à finir sur Mac. Un seul fichier :
 
 ## Usage
 
-- **Double-clic** : interface graphique. L'app détecte le hardware
-  et **décide seule de la cible**, avec justification affichée.
-  Tu choisis juste le dossier de sortie, puis « Créer l'EFI » ou
-  « Préparer l'installation complète ». Forcer un autre modèle
-  existe, mais relégué dans « Avancé », replié par défaut.
+- **Double-clic** : interface graphique sombre moderne, en cartes.
+  L'app détecte le hardware et **décide seule de la cible**, avec
+  justification et statut coloré (proven/untested/blocked). Tu
+  choisis le dossier de sortie, ajustes les **options EFI** si tu
+  veux (voir ci-dessous), puis « Créer l'EFI » ou « Préparer
+  l'installation complète » — progression et journal en direct,
+  l'interface ne gèle plus pendant le travail. Forcer un autre
+  modèle existe en carte « Avancé », secondaire.
 - **Ligne de commande** :
   - `PTech-EFI-Creator.exe --detect` — hardware + cible décidée
   - `PTech-EFI-Creator.exe --out D:\EFI-test` — EFI, cible automatique
@@ -23,10 +26,21 @@ en kit prêt à finir sur Mac. Un seul fichier :
     — kit d'installation complète (voir ci-dessous)
   - `PTech-EFI-Creator.exe --prepare --dry-run` — plan du kit :
     URLs, tailles, espace requis, sans rien télécharger
+  - Options EFI (CLI et panneau GUI), appliquées en post-traitement
+    au `config.plist` généré :
+    `--verbose` / `--no-verbose` (-v), `--debug` / `--no-debug`
+    (AppleDebug/Panic + `debug=0x100`), `--hide-verbose`,
+    `--show-picker` / `--no-picker`, `--picker-timeout N`,
+    `--sip unchanged|enabled|partial|disabled`,
+    `--secure-boot-model Default|Disabled`,
+    `--scan-policy all|internal|external`.
+    Défauts : on ne touche pas aux réglages du builder, sauf
+    `HideVerbose=false` sur les drivers UEFI (exigé par
+    OpenCore 1.0.8).
 
 Sortie dans le dossier choisi : `esp/` (l'arbre EFI), `boot-efi.zip`,
 `base-efi.json` (enregistrement du build), `target.json`,
-`hardware.txt`.
+`hardware.txt`, `build-efi.log`.
 
 ## Comment ça marche
 
@@ -65,8 +79,17 @@ Sortie dans le dossier choisi : `esp/` (l'arbre EFI), `boot-efi.zip`,
    épinglées (OpenCore 1.0.8 RELEASE, sha256 vérifié ; source OCLP
    dortania au commit épinglé par hao ; hao au pin), puis
    `release/stages/build-efi.py` de hao lancé avec le Python embarqué
-   dans l'exe. Garde-fou : si un `CoreServices/boot.efi` Apple
-   apparaît dans la sortie, elle est refusée.
+   dans l'exe. Le builder importe la détection hôte macOS-only
+   d'OCLP (`objc`, `CoreFoundation`, `Foundation`, `PyObjCTools`,
+   `py_sip_xnu`, `packaging`) : l'app génère des **stubs magiques**
+   dans le cache et les injecte via `PYTHONPATH` / `sys.path`
+   (mode `--run-builder` inclus, jamais de `-I` qui les ignore) —
+   c'était la cause de l'échec `build-efi.py` sous Windows.
+   Log complet sauvegardé dans `build-efi.log` ; en cas d'échec,
+   les 30 dernières lignes + le chemin du log sont affichés.
+   Post-traitement : options EFI ci-dessus, retrait de
+   `EFI/APPLE` et `System/.../CoreServices/boot.efi` (binaires
+   Apple jamais redistribués), garde-fou final sur `boot.efi`.
 
 ## Préparer l'installation complète (`--prepare`)
 

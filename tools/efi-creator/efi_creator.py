@@ -31,6 +31,9 @@ Usage :
                                         + finish-on-mac.command
   PTech-EFI-Creator.exe --prepare --dry-run
                                         plan du kit, sans téléchargement
+  Options EFI : --verbose, --debug, --hide-verbose,
+  --show-picker/--no-picker, --picker-timeout N, --sip NIVEAU,
+  --secure-boot-model MODELE, --scan-policy all|internal|external
 """
 from __future__ import annotations
 
@@ -46,11 +49,11 @@ import sys
 import tempfile
 import urllib.request
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 APP_NAME = "PTech EFI Creator"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 # Pièces épinglées (mêmes pins que golden/ du repo OCLP-PTech).
 OPENCORE_VERSION = "1.0.8"
@@ -79,6 +82,196 @@ DEFAULT_EFI_SETTINGS = {
     "disable_mediaanalysisd": True,
     "boot_efi": False,
 }
+
+# ------------------------------------------------------------- options EFI
+
+SIP_VALUES = {
+    "unchanged": None,
+    "enabled": 0x000,
+    "partial": 0x803,    # kexts non signés + FS non restreint + root non authentifié
+    "disabled": 0xFFF,
+}
+# Masques OpenCore ScanPolicy : systèmes de fichiers utiles + familles
+# de périphériques. 0 = tout scanner (défaut OpenCore).
+_SCAN_FS = 0x100 | 0x200 | 0x400          # APFS + HFS + ESP
+_SCAN_INTERNAL = 0x10000 | 0x20000 | 0x40000 | 0x80000 | 0x100000
+_SCAN_EXTERNAL = 0x200000 | 0x400000 | 0x800000 | 0x1000000
+SCAN_POLICIES = {
+    "all": 0,
+    "internal": _SCAN_FS | _SCAN_INTERNAL,
+    "external": _SCAN_FS | _SCAN_EXTERNAL,
+}
+
+
+@dataclass
+class EfiOptions:
+    """Options appliquées en post-traitement au config.plist généré.
+
+    None = ne pas toucher au réglage du builder (défaut sûr pour SIP,
+    SecureBootModel, picker…). La décision automatique de cible
+    n'est jamais affectée par ces options.
+    """
+    verbose: bool | None = None
+    debug: bool | None = None
+    hide_verbose: bool = False
+    show_picker: bool | None = None
+    picker_timeout: int | None = None
+    sip: str = "unchanged"
+    secure_boot_model: str | None = None
+    scan_policy: str = "all"
+
+    def validate(self) -> "EfiOptions":
+        if self.sip not in SIP_VALUES:
+            raise ValueError(f"SIP inconnu : {self.sip} (choix : {', '.join(SIP_VALUES)})")
+        if self.scan_policy not in SCAN_POLICIES:
+            raise ValueError(
+                f"ScanPolicy inconnue : {self.scan_policy} "
+                f"(choix : {', '.join(SCAN_POLICIES)})")
+        if self.picker_timeout is not None and not 0 <= self.picker_timeout <= 600:
+            raise ValueError("Timeout picker hors limites (0 à 600 secondes)")
+        return self
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ------------------------------------------------- stubs builder (Windows)
+#
+# Cause de l'échec build-efi.py sous Windows : le builder hao importe
+# la source OCLP, dont la chaîne de détection hôte est macOS-only :
+#   build-efi.py -> opencore_legacy_patcher.constants
+#     -> detections.device_probe -> detections.ioreg
+#     -> import objc / CoreFoundation / Foundation / PyObjCTools
+#   + py_sip_xnu (detections.sip) et packaging (constants).
+# Cette détection hôte est inutilisée ici (le modèle vient du profil
+# cible), donc des stubs "magiques" suffisent : tout attribut ou
+# appel retourne un dummy. Même correctif que la CI ubuntu.
+
+MAGIC_STUB = '''# Stub magique PTech : remplace un module macOS-only sous Windows.
+# La detection hote OCLP (objc/CoreFoundation/Foundation/PyObjCTools,
+# py_sip_xnu) est inutilisee par le builder EFI : le modele vient du
+# profil cible. Tout attribut/appel retourne un dummy inoffensif.
+class _Dummy:
+    def __call__(self, *args, **kwargs):
+        return _Dummy()
+    def __getattr__(self, name):
+        return _Dummy()
+    def __iter__(self):
+        return iter(())
+    def __bool__(self):
+        return False
+
+def __getattr__(name):
+    return _Dummy()
+'''
+
+PACKAGING_VERSION_STUB = '''# Fallback minimal packaging.version (parse/compare simples).
+# Suffisant pour les comparaisons de versions d'OCLP quand le vrai
+# paquet packaging est absent de l'environnement du builder.
+import re
+
+class InvalidVersion(ValueError):
+    pass
+
+def _key(text):
+    parts = re.split(r"[.+!_-]", str(text).strip().lstrip("vV"))
+    key = []
+    for part in parts:
+        if part == "":
+            continue
+        key.append((0, int(part), "") if part.isdigit() else (1, 0, part.lower()))
+    if not key:
+        raise InvalidVersion(str(text))
+    return key
+
+class Version:
+    def __init__(self, text):
+        self._text = str(text)
+        self._key = _key(text)
+    @property
+    def release(self):
+        return tuple(item[1] for item in self._key if item[0] == 0)
+    def _cmp(self, other):
+        if not isinstance(other, Version):
+            return NotImplemented
+        size = max(len(self._key), len(other._key))
+        pad = (0, 0, "")
+        mine = self._key + [pad] * (size - len(self._key))
+        theirs = other._key + [pad] * (size - len(other._key))
+        return (mine > theirs) - (mine < theirs)
+    def __eq__(self, other):
+        result = self._cmp(other)
+        return result if result is NotImplemented else result == 0
+    def __lt__(self, other):
+        result = self._cmp(other)
+        return result if result is NotImplemented else result < 0
+    def __le__(self, other):
+        result = self._cmp(other)
+        return result if result is NotImplemented else result <= 0
+    def __gt__(self, other):
+        result = self._cmp(other)
+        return result if result is NotImplemented else result > 0
+    def __ge__(self, other):
+        result = self._cmp(other)
+        return result if result is NotImplemented else result >= 0
+    def __hash__(self):
+        return hash(tuple(self._key))
+    def __str__(self):
+        return self._text
+    __repr__ = __str__
+
+def parse(text):
+    return Version(text)
+'''
+
+STUB_MODULES = ("objc", "CoreFoundation", "Foundation", "py_sip_xnu")
+
+
+def ensure_builder_stubs(base: Path | None = None,
+                         force_packaging: bool = False) -> Path:
+    """Génère le dossier stubs dans le cache et retourne son chemin.
+
+    À placer en tête de sys.path / PYTHONPATH du sous-processus
+    builder. Le fallback packaging n'est écrit que si le vrai paquet
+    est absent (jamais d'ombre portée sur un packaging installé),
+    sauf force_packaging (tests).
+    """
+    import importlib.util
+    stubs = (base or cache_dir()) / "builder-stubs"
+    (stubs / "PyObjCTools").mkdir(parents=True, exist_ok=True)
+    for module in STUB_MODULES:
+        (stubs / f"{module}.py").write_text(MAGIC_STUB, encoding="utf-8")
+    (stubs / "PyObjCTools" / "__init__.py").write_text(MAGIC_STUB, encoding="utf-8")
+    (stubs / "PyObjCTools" / "Conversion.py").write_text(MAGIC_STUB, encoding="utf-8")
+    if force_packaging or importlib.util.find_spec("packaging") is None:
+        package = stubs / "packaging"
+        package.mkdir(exist_ok=True)
+        (package / "__init__.py").write_text(
+            "# Fallback packaging minimal (voir version.py).\n", encoding="utf-8")
+        (package / "version.py").write_text(PACKAGING_VERSION_STUB, encoding="utf-8")
+    return stubs
+
+
+def builder_environment(stubs: Path) -> dict:
+    """Environnement du sous-processus builder : stubs en tête de
+    PYTHONPATH. Le mode isolé -I est proscrit : il ignore PYTHONPATH
+    (c'est ce qui cassait la CI ubuntu, et Windows avec)."""
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(stubs) + (os.pathsep + existing if existing else "")
+    return env
+
+
+def install_builder_stubs() -> Path:
+    """Côté --run-builder : stubs du cache + PYTHONPATH hérité en
+    tête de sys.path, avant d'exécuter build-efi.py."""
+    stubs = ensure_builder_stubs()
+    for entry in [str(stubs)] + [
+            p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]:
+        if entry not in sys.path:
+            sys.path.insert(0, entry)
+    return stubs
+
 
 MAC_MODEL_RE = re.compile(
     r"^(MacBookPro|MacBookAir|MacBook|Macmini|MacPro|iMacPro|iMac|Xserve)\d+,\d+$"
@@ -519,9 +712,101 @@ def check_no_apple_boot_efi(esp: Path) -> None:
                 f"boot.efi Apple présent dans l'EFI générée ({path}) : sortie refusée")
 
 
+def strip_apple_binaries(esp: Path) -> list[str]:
+    """Retire les binaires Apple de l'ESP pristine (EFI/APPLE :
+    Firmware.scap, boot.efi ; System/CoreServices/boot.efi).
+    Jamais redistribués. Retourne les chemins retirés."""
+    removed = []
+    for relative in (Path("EFI") / "APPLE",):
+        target = esp / relative
+        if target.is_dir():
+            shutil.rmtree(target)
+            removed.append(str(relative))
+    boot_efi = esp / "System" / "Library" / "CoreServices" / "boot.efi"
+    alt_boot = esp / "System" / "CoreServices" / "boot.efi"
+    for candidate in (boot_efi, alt_boot):
+        if candidate.is_file():
+            candidate.unlink()
+            removed.append(str(candidate.relative_to(esp)))
+    # Élaguer les dossiers System devenus vides.
+    for folder in (esp / "System" / "Library" / "CoreServices",
+                   esp / "System" / "Library", esp / "System" / "CoreServices",
+                   esp / "System"):
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
+    return removed
+
+
+def _set_boot_arg(args: list[str], token: str, enabled: bool) -> list[str]:
+    args = [a for a in args if a != token]
+    if enabled:
+        args.append(token)
+    return args
+
+
+def apply_efi_options(esp: Path, options: EfiOptions | None = None) -> dict:
+    """Post-traitement du config.plist généré : HideVerbose (exigé
+    par OpenCore 1.0.8 sur chaque driver UEFI), boot-args verbose /
+    debug, picker, SIP, SecureBootModel, ScanPolicy."""
+    import plistlib
+    options = (options or EfiOptions()).validate()
+    config_path = esp / "EFI" / "OC" / "config.plist"
+    if not config_path.is_file():
+        raise RuntimeError(f"config.plist introuvable après génération : {config_path}")
+    with config_path.open("rb") as handle:
+        config = plistlib.load(handle)
+
+    for driver in config.setdefault("UEFI", {}).setdefault("Drivers", []):
+        if isinstance(driver, dict):
+            driver["HideVerbose"] = bool(options.hide_verbose)
+
+    misc = config.setdefault("Misc", {})
+    boot = misc.setdefault("Boot", {})
+    if options.show_picker is not None:
+        boot["ShowPicker"] = bool(options.show_picker)
+    if options.picker_timeout is not None:
+        boot["Timeout"] = int(options.picker_timeout)
+    if options.debug is not None:
+        debug = misc.setdefault("Debug", {})
+        debug["AppleDebug"] = bool(options.debug)
+        debug["ApplePanic"] = bool(options.debug)
+        debug["Target"] = 67 if options.debug else 0
+    security = misc.setdefault("Security", {})
+    if options.secure_boot_model:
+        security["SecureBootModel"] = options.secure_boot_model
+    security["ScanPolicy"] = SCAN_POLICIES[options.scan_policy]
+
+    nvram = (config.setdefault("NVRAM", {}).setdefault("Add", {})
+             .setdefault("7C436110-AB2A-4BBB-A880-FE41995C9F82", {}))
+    args = str(nvram.get("boot-args", "")).split()
+    if options.verbose is not None:
+        args = _set_boot_arg(args, "-v", bool(options.verbose))
+    if options.debug is not None:
+        args = _set_boot_arg(args, "debug=0x100", bool(options.debug))
+        args = _set_boot_arg(args, "keepsyms=1", bool(options.debug))
+    nvram["boot-args"] = " ".join(args)
+    sip_value = SIP_VALUES[options.sip]
+    if sip_value is not None:
+        nvram["csr-active-config"] = sip_value.to_bytes(4, "little")
+
+    with config_path.open("wb") as handle:
+        plistlib.dump(config, handle, sort_keys=False)
+    return {"config": str(config_path), "options": options.to_dict(),
+            "boot_args": nvram["boot-args"]}
+
+
 def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
-                 proposal: Proposal | None = None) -> dict:
-    """Télécharge les pièces épinglées et lance build-efi.py de hao."""
+                 proposal: Proposal | None = None,
+                 options: EfiOptions | None = None) -> dict:
+    """Télécharge les pièces épinglées et lance build-efi.py de hao.
+
+    Stubs macOS-only injectés avant le builder (cause de l'échec
+    Windows), log complet sauvegardé, post-traitement config.plist
+    (HideVerbose 1.0.8 + options) et retrait des binaires Apple.
+    """
+    options = (options or EfiOptions()).validate()
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     esp = out_dir / "esp"
@@ -550,12 +835,16 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
     builder = hao_src / "release" / "stages" / "build-efi.py"
     if not builder.is_file():
         raise RuntimeError(f"build-efi.py introuvable dans l'archive hao : {builder}")
+    # Stubs des modules macOS-only importés par OCLP (objc & co) :
+    # sans eux, build-efi.py meurt sous Windows sur import objc.
+    stubs = ensure_builder_stubs(cache)
     # En exe PyInstaller onefile, sys.executable est l'exe lui-même :
     # on se ré-exécute en mode caché --run-builder (voir main()).
+    # Jamais de -I : le mode isolé ignore PYTHONPATH et les stubs.
     if getattr(sys, "frozen", False):
         command = [sys.executable, "--run-builder", str(builder)]
     else:
-        command = [sys.executable, "-I", str(builder)]
+        command = [sys.executable, str(builder)]
     command += [
         "--source", str(oclp_src),
         "--target", str(target_path),
@@ -565,12 +854,27 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
         "--revision", OCLP_REVISION,
     ]
     log("Génération de l'EFI (build-efi.py de hao)…")
-    proc = subprocess.run(command, capture_output=True, text=True)
+    proc = subprocess.run(command, capture_output=True, text=True,
+                          env=builder_environment(stubs))
+    log_path = out_dir / "build-efi.log"
+    log_path.write_text(
+        "$ " + " ".join(command) + "\n\n--- stdout ---\n" + proc.stdout
+        + "\n--- stderr ---\n" + proc.stderr
+        + f"\n--- exit {proc.returncode} ---\n", encoding="utf-8")
     if proc.stdout.strip():
         log(proc.stdout.strip())
     if proc.returncode != 0:
+        tail = "\n".join(
+            (proc.stderr.strip() or proc.stdout.strip()).splitlines()[-30:])
         raise RuntimeError(
-            "build-efi.py a échoué :\n" + (proc.stderr.strip() or proc.stdout.strip()))
+            "build-efi.py a échoué (30 dernières lignes) :\n" + tail
+            + f"\nLog complet : {log_path}")
+    removed = strip_apple_binaries(esp)
+    if removed:
+        log("Binaires Apple retirés de la sortie : " + ", ".join(removed))
+    applied = apply_efi_options(esp, options)
+    log(f"Options appliquées au config.plist : boot-args "
+        f"« {applied['boot_args']} », HideVerbose={options.hide_verbose}")
     check_no_apple_boot_efi(esp)
 
     zip_path = out_dir / "boot-efi.zip"
@@ -585,6 +889,8 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
         "zip": str(zip_path),
         "zip_sha256": sha256_file(zip_path),
         "record": str(out_dir / "base-efi.json"),
+        "log": str(log_path),
+        "options": options.to_dict(),
     }
     log(f"EFI générée : {esp}")
     log(f"Archive     : {zip_path} (sha256 {result['zip_sha256']})")
@@ -945,7 +1251,8 @@ def print_plan(plan: dict, log=print) -> None:
 
 def prepare_kit(entry: dict, hw: Hardware, out_dir: Path,
                 dry_run: bool = False, log=print,
-                proposal: Proposal | None = None) -> dict:
+                proposal: Proposal | None = None,
+                options: EfiOptions | None = None) -> dict:
     """Windows prépare tout ce qui est possible sans macOS et produit
     un kit prêt à finir en un clic sur Mac. Ne construit jamais
     l'image APFS finale : c'est le travail du Mac."""
@@ -974,7 +1281,8 @@ def prepare_kit(entry: dict, hw: Hardware, out_dir: Path,
     log(f"InstallAssistant.pkg (xar) : {len(pkg_info['entries'])} entrées listées")
     log("KDK : hash vérifié seulement, ouverture du dmg sur le Mac.")
     # EFI du modèle, target et hardware à la racine du kit.
-    efi = generate_efi(entry, hw, out_dir / "efi", log=log, proposal=proposal)
+    efi = generate_efi(entry, hw, out_dir / "efi", log=log, proposal=proposal,
+                       options=options)
     shutil.copyfile(out_dir / "efi" / "target.json", out_dir / "target.json")
     shutil.copyfile(out_dir / "efi" / "hardware.txt", out_dir / "hardware.txt")
     script = out_dir / "finish-on-mac.command"
@@ -1001,6 +1309,7 @@ def prepare_kit(entry: dict, hw: Hardware, out_dir: Path,
         "pkg_entries": pkg_info["entries"],
         "efi": {"dir": "efi/esp", "zip": "efi/boot-efi.zip",
                 "zip_sha256": efi["zip_sha256"]},
+        "efi_options": (options or EfiOptions()).to_dict(),
         "pins": {"hao": HAO_PIN, "opencore": OPENCORE_VERSION,
                  "oclp_revision": OCLP_REVISION},
         "mac_steps": plan["mac_steps"],
@@ -1022,60 +1331,236 @@ def prepare_kit(entry: dict, hw: Hardware, out_dir: Path,
 
 # ---------------------------------------------------------------------- GUI
 #
-# Écran principal : hardware détecté + cible DÉCIDÉE automatiquement
-# + justification + statut, boutons d'action. La sélection manuelle
-# d'un modèle est reléguée dans "Avancé : forcer un autre modèle",
-# repliée par défaut : ce n'est jamais l'étape par défaut.
+# Interface sombre moderne, cartes : hardware, cible DÉCIDÉE
+# automatiquement, options EFI visibles mais secondaires, journal
+# + progression. Override modèle en carte Avancé, jamais par défaut.
 
 def run_gui(catalog: dict) -> int:
+    """Interface moderne sombre : cartes hardware / cible décidée /
+    options / journal, progression, travail en thread (l'UI ne gèle
+    plus pendant téléchargements et génération). La décision
+    automatique reste le parcours par défaut ; les options et
+    l'override modèle sont secondaires mais visibles."""
+    import queue
+    import threading
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
+    BG, CARD, CARD2 = "#101418", "#1a2027", "#222a33"
+    TEXT, MUTED, ACCENT = "#e8edf2", "#9aa7b4", "#4da3ff"
+    GREEN, AMBER, RED = "#3fb96f", "#e0a63c", "#e05656"
+    FONT = "Segoe UI"
+
     root = tk.Tk()
     root.title(f"{APP_NAME} {VERSION}")
-    root.geometry("640x620")
+    root.geometry("900x780")
+    root.minsize(820, 700)
+    root.configure(bg=BG)
+
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except tk.TclError:
+        pass
+    style.configure("TCombobox", fieldbackground=CARD2, background=CARD2,
+                    foreground=TEXT, arrowcolor=TEXT)
+    style.configure("TSpinbox", fieldbackground=CARD2, background=CARD2,
+                    foreground=TEXT, arrowcolor=TEXT)
+    style.configure("Horizontal.TProgressbar", background=ACCENT,
+                    troughcolor=CARD2, bordercolor=CARD2)
+
     hw = detect_hardware()
-    state = {"proposal": decide_target(hw, catalog)}
+    state = {"proposal": decide_target(hw, catalog), "busy": False}
+    events: queue.Queue = queue.Queue()
 
-    tk.Label(root, text=APP_NAME, font=("Segoe UI", 16, "bold")).pack(pady=8)
-    decision_box = tk.Text(root, height=11, wrap="word")
-    decision_box.pack(fill="x", padx=12)
+    def card(parent, title):
+        frame = tk.Frame(parent, bg=CARD, highlightbackground="#2c3642",
+                         highlightthickness=1, padx=14, pady=10)
+        tk.Label(frame, text=title, bg=CARD, fg=MUTED,
+                 font=(FONT, 9, "bold")).pack(anchor="w", pady=(0, 6))
+        return frame
 
-    def refresh() -> None:
-        proposal = state["proposal"]
-        text = hw.report() + "\n" + proposal.decision_line() + "\n"
-        if proposal.justification:
-            text += f"Justification : {proposal.justification}\n"
-        if proposal.warning:
-            text += f"Attention : {proposal.warning}\n"
-        if proposal.blocked:
-            text += ("\nHardware non supporté : les boutons sont "
-                     "désactivés. L'override avancé ci-dessous reste "
-                     "possible en connaissance de cause.\n")
-        decision_box.configure(state="normal")
-        decision_box.delete("1.0", "end")
-        decision_box.insert("1.0", text)
-        decision_box.configure(state="disabled")
-        usable = proposal.entry is not None and not proposal.blocked
-        for button in action_buttons:
-            button.configure(state="normal" if usable else "disabled")
+    def label(parent, text, size=10, color=TEXT, bold=False, **kw):
+        return tk.Label(parent, text=text, bg=parent["bg"], fg=color,
+                        font=(FONT, size, "bold" if bold else "normal"),
+                        justify="left", anchor="w", **kw)
 
+    def button(parent, text, command, primary=False):
+        return tk.Button(
+            parent, text=text, command=command, relief="flat", cursor="hand2",
+            font=(FONT, 11, "bold" if primary else "normal"),
+            bg=ACCENT if primary else CARD2,
+            fg="#ffffff" if primary else TEXT,
+            activebackground="#3b8ae0" if primary else "#2c3642",
+            activeforeground="#ffffff", padx=14, pady=8)
+
+    def check(parent, text, variable):
+        return tk.Checkbutton(
+            parent, text=text, variable=variable, bg=CARD, fg=TEXT,
+            selectcolor=CARD2, activebackground=CARD, activeforeground=TEXT,
+            font=(FONT, 10), anchor="w")
+
+    # --- en-tête ------------------------------------------------------
+    header = tk.Frame(root, bg=BG)
+    header.pack(fill="x", padx=18, pady=(14, 8))
+    label(header, APP_NAME, size=20, bold=True).pack(side="left")
+    label(header, f"  v{VERSION} · OpenCore {OPENCORE_VERSION} · Golden Gate",
+          size=10, color=MUTED).pack(side="left", pady=(8, 0))
+
+    body = tk.Frame(root, bg=BG)
+    body.pack(fill="both", expand=True, padx=18)
+    left = tk.Frame(body, bg=BG)
+    left.pack(side="left", fill="both", expand=True, padx=(0, 8))
+    right = tk.Frame(body, bg=BG, width=330)
+    right.pack(side="right", fill="y", padx=(8, 0))
+    right.pack_propagate(False)
+
+    # --- carte hardware ----------------------------------------------
+    hw_card = card(left, "HARDWARE DÉTECTÉ")
+    hw_card.pack(fill="x", pady=(0, 10))
+    if hw.available:
+        rows = [("Modèle SMBIOS", hw.smbios_model or "inconnu"),
+                ("Fabricant", hw.manufacturer or "inconnu"),
+                ("CPU", hw.cpu or "inconnu"),
+                ("GPU", ", ".join(hw.gpus) or "inconnu"),
+                ("Carte mère", hw.motherboard or "inconnue"),
+                ("RAM", f"{hw.ram_gb:.1f} Gio" if hw.ram_gb else "inconnue")]
+    else:
+        rows = [("Détection", hw.reason)]
+    for name, value in rows:
+        row = tk.Frame(hw_card, bg=CARD)
+        row.pack(fill="x", pady=1)
+        label(row, name, size=9, color=MUTED).pack(side="left")
+        label(row, value, size=10).pack(side="right")
+
+    # --- carte cible décidée ------------------------------------------
+    target_card = card(left, "CIBLE DÉCIDÉE AUTOMATIQUEMENT")
+    target_card.pack(fill="x", pady=(0, 10))
+    target_title = label(target_card, "", size=15, bold=True)
+    target_title.pack(anchor="w")
+    status_label = label(target_card, "", size=10, bold=True)
+    status_label.pack(anchor="w", pady=(2, 4))
+    justification_label = label(target_card, "", size=10, color=MUTED,
+                                wraplength=460)
+    justification_label.pack(anchor="w", fill="x")
+    warning_label = label(target_card, "", size=10, color=AMBER,
+                          wraplength=460)
+    warning_label.pack(anchor="w", fill="x", pady=(4, 0))
+
+    # --- sortie + actions ---------------------------------------------
+    out_card = card(left, "DOSSIER DE SORTIE")
+    out_card.pack(fill="x", pady=(0, 10))
     out_var = tk.StringVar(value=str(Path.home() / "PTech-EFI"))
-    frame = tk.Frame(root)
-    frame.pack(fill="x", padx=12, pady=10)
-    tk.Label(frame, text="Dossier de sortie :").pack(side="left")
-    tk.Entry(frame, textvariable=out_var, width=44).pack(side="left", padx=6)
-    tk.Button(frame, text="Parcourir…",
-              command=lambda: out_var.set(
-                  filedialog.askdirectory() or out_var.get())).pack(side="left")
+    out_row = tk.Frame(out_card, bg=CARD)
+    out_row.pack(fill="x")
+    tk.Entry(out_row, textvariable=out_var, bg=CARD2, fg=TEXT,
+             insertbackground=TEXT, relief="flat",
+             font=(FONT, 10)).pack(side="left", fill="x", expand=True,
+                                    ipady=6, padx=(0, 8))
+    button(out_row, "Parcourir…",
+           lambda: out_var.set(filedialog.askdirectory() or out_var.get())
+           ).pack(side="right")
 
-    log_box = tk.Text(root, height=9, wrap="word")
-    log_box.pack(fill="both", expand=True, padx=12, pady=6)
+    actions = tk.Frame(left, bg=BG)
+    actions.pack(fill="x", pady=(2, 10))
+
+    # --- journal + progression ----------------------------------------
+    log_card = card(left, "JOURNAL")
+    log_card.pack(fill="both", expand=True)
+    log_box = tk.Text(log_card, height=8, wrap="word", bg="#0c0f12",
+                      fg="#c9d4df", relief="flat", font=("Consolas", 9))
+    log_box.pack(fill="both", expand=True)
+    progress = ttk.Progressbar(log_card, mode="indeterminate",
+                               style="Horizontal.TProgressbar")
+    progress.pack(fill="x", pady=(8, 0))
+
+    # --- options (visibles, secondaires) ------------------------------
+    opt_card = card(right, "OPTIONS EFI")
+    opt_card.pack(fill="x", pady=(0, 10))
+    verbose_var = tk.BooleanVar(value=False)
+    debug_var = tk.BooleanVar(value=False)
+    hide_verbose_var = tk.BooleanVar(value=False)
+    show_picker_var = tk.BooleanVar(value=True)
+    check(opt_card, "Boot verbose (-v)", verbose_var).pack(fill="x")
+    check(opt_card, "Debug OpenCore", debug_var).pack(fill="x")
+    check(opt_card, "HideVerbose (drivers UEFI)", hide_verbose_var).pack(fill="x")
+    check(opt_card, "Afficher le picker", show_picker_var).pack(fill="x")
+
+    def option_row(text):
+        row = tk.Frame(opt_card, bg=CARD)
+        row.pack(fill="x", pady=(6, 0))
+        label(row, text, size=9, color=MUTED).pack(anchor="w")
+        return row
+
+    timeout_var = tk.IntVar(value=5)
+    ttk.Spinbox(option_row("Timeout picker (secondes)"),
+                from_=0, to=600, textvariable=timeout_var,
+                width=10).pack(anchor="w", pady=(2, 0))
+    sip_var = tk.StringVar(value="unchanged")
+    ttk.Combobox(option_row("SIP (csr-active-config)"), textvariable=sip_var,
+                 values=["unchanged", "enabled", "partial", "disabled"],
+                 state="readonly").pack(fill="x", pady=(2, 0))
+    secure_var = tk.StringVar(value="unchanged")
+    ttk.Combobox(option_row("SecureBootModel"), textvariable=secure_var,
+                 values=["unchanged", "Default", "Disabled"],
+                 state="readonly").pack(fill="x", pady=(2, 0))
+    scan_var = tk.StringVar(value="all")
+    ttk.Combobox(option_row("ScanPolicy (volumes du picker)"),
+                 textvariable=scan_var,
+                 values=["all", "internal", "external"],
+                 state="readonly").pack(fill="x", pady=(2, 0))
+    label(opt_card, "Appliquées au config.plist après génération.",
+          size=8, color=MUTED).pack(anchor="w", pady=(8, 0))
+
+    def current_options() -> EfiOptions:
+        return EfiOptions(
+            verbose=bool(verbose_var.get()),
+            debug=bool(debug_var.get()),
+            hide_verbose=bool(hide_verbose_var.get()),
+            show_picker=bool(show_picker_var.get()),
+            picker_timeout=int(timeout_var.get()),
+            sip=sip_var.get(),
+            secure_boot_model=(None if secure_var.get() == "unchanged"
+                               else secure_var.get()),
+            scan_policy=scan_var.get(),
+        ).validate()
+
+    # --- avancé : override modèle --------------------------------------
+    adv_card = card(right, "AVANCÉ — FORCER UN MODÈLE")
+    adv_card.pack(fill="x")
+    labels = [f"{e['model']} — {e['name']} [{e['status']}]"
+              for e in catalog["models"]]
+    combo = ttk.Combobox(adv_card, values=labels, state="readonly")
+    if state["proposal"].entry:
+        combo.current(catalog["models"].index(state["proposal"].entry))
+    combo.pack(fill="x", pady=(0, 8))
 
     def log(message: str) -> None:
         log_box.insert("end", str(message) + "\n")
         log_box.see("end")
-        root.update_idletasks()
+
+    def refresh() -> None:
+        proposal = state["proposal"]
+        if proposal.entry:
+            target_title.configure(
+                text=f"{proposal.entry['model']} — {proposal.entry['name']}")
+            status = proposal.entry["status"]
+            color = {"proven": GREEN, "untested": AMBER,
+                     "blocked": RED}.get(status, MUTED)
+            status_label.configure(
+                text=f"● {status}" + (" · décision automatique"
+                                       if proposal.kind != "manuel"
+                                       else " · modèle forcé (avancé)"),
+                fg=color)
+        else:
+            target_title.configure(text="Aucune cible")
+            status_label.configure(text="● hardware non supporté", fg=RED)
+        justification_label.configure(text=proposal.justification)
+        warning_label.configure(text=proposal.warning)
+        usable = (proposal.entry is not None and not proposal.blocked
+                  and not state["busy"])
+        for btn in action_buttons:
+            btn.configure(state="normal" if usable else "disabled")
 
     def current_entry() -> dict | None:
         proposal = state["proposal"]
@@ -1086,62 +1571,59 @@ def run_gui(catalog: dict) -> int:
             return None
         if entry["status"] == "blocked" and not messagebox.askyesno(
                 APP_NAME,
-                f"{entry['model']} est hors périmètre ({entry.get('note', 'bloqué')}).\n"
+                f"{entry['model']} est hors périmètre "
+                f"({entry.get('note', 'bloqué')}).\n"
                 "Continuer quand même, en connaissance de cause ?"):
             return None
         return entry
 
-    def on_generate() -> None:
+    def run_work(kind: str) -> None:
         entry = current_entry()
-        if entry is None:
+        if entry is None or state["busy"]:
             return
         try:
-            generate_efi(entry, hw, Path(out_var.get()), log=log,
-                         proposal=state["proposal"])
-            messagebox.showinfo(APP_NAME, "EFI de base générée.\n"
-                                "Rappel : ce n'est pas macOS 27 installé, "
-                                "et seule la cible MacBookPro9,2 est prouvée.")
-        except Exception as exc:  # affiché à l'utilisateur, jamais avalé
-            log(f"ERREUR : {exc}")
-            messagebox.showerror(APP_NAME, str(exc))
-
-    def on_prepare() -> None:
-        entry = current_entry()
-        if entry is None:
+            options = current_options()
+        except (ValueError, tk.TclError) as exc:
+            messagebox.showerror(APP_NAME, f"Options invalides : {exc}")
             return
-        try:
-            prepare_kit(entry, hw, Path(out_var.get()), log=log,
-                        proposal=state["proposal"])
-            messagebox.showinfo(
-                APP_NAME,
-                "Kit d'installation préparé : pièces vérifiées + EFI.\n"
-                "Copie le dossier sur le Mac et lance finish-on-mac.command "
-                "pour construire l'image (macOS requis pour cette étape).")
-        except Exception as exc:
-            log(f"ERREUR : {exc}")
-            messagebox.showerror(APP_NAME, str(exc))
+        proposal, out_dir = state["proposal"], Path(out_var.get())
+        state["busy"] = True
+        refresh()
+        progress.start(12)
+        log(f"Options : verbose={options.verbose}, debug={options.debug}, "
+            f"picker={options.show_picker}/{options.picker_timeout}s, "
+            f"SIP={options.sip}, scan={options.scan_policy}")
 
-    buttons = tk.Frame(root)
-    buttons.pack(pady=8)
+        def worker() -> None:
+            try:
+                if kind == "prepare":
+                    prepare_kit(entry, hw, out_dir,
+                                log=lambda m: events.put(("log", m)),
+                                proposal=proposal, options=options)
+                    events.put(("done",
+                                "Kit d'installation préparé : pièces "
+                                "vérifiées + EFI.\nCopie le dossier sur le "
+                                "Mac et lance finish-on-mac.command."))
+                else:
+                    generate_efi(entry, hw, out_dir,
+                                 log=lambda m: events.put(("log", m)),
+                                 proposal=proposal, options=options)
+                    events.put(("done",
+                                "EFI de base générée.\nRappel : ce n'est pas "
+                                "macOS 27 installé, et seule la cible "
+                                "MacBookPro9,2 est prouvée."))
+            except Exception as exc:  # remonté à l'UI, jamais avalé
+                events.put(("error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     action_buttons = [
-        tk.Button(buttons, text="Créer l'EFI", command=on_generate,
-                  font=("Segoe UI", 12, "bold")),
-        tk.Button(buttons, text="Préparer l'installation complète",
-                  command=on_prepare, font=("Segoe UI", 12, "bold")),
+        button(actions, "Créer l'EFI", lambda: run_work("efi"), primary=True),
+        button(actions, "Préparer l'installation complète",
+               lambda: run_work("prepare"), primary=True),
     ]
-    for button in action_buttons:
-        button.pack(side="left", padx=6)
-
-    # --- Avancé : override manuel, replié par défaut -----------------
-    advanced = tk.Frame(root)
-    labels = [f"{e['model']} — {e['name']} [{e['status']}]"
-              for e in catalog["models"]]
-    combo = ttk.Combobox(advanced, values=labels, state="readonly", width=72)
-    if state["proposal"].entry:
-        combo.current(catalog["models"].index(state["proposal"].entry))
-    combo.pack(padx=12, fill="x", pady=4)
-    adv_buttons = tk.Frame(advanced)
-    adv_buttons.pack(pady=4)
+    action_buttons[0].pack(side="left", padx=(0, 8))
+    action_buttons[1].pack(side="left")
 
     def on_force() -> None:
         entry = catalog["models"][combo.current()]
@@ -1154,40 +1636,41 @@ def run_gui(catalog: dict) -> int:
         refresh()
         log("Retour à la décision automatique.")
 
-    tk.Button(adv_buttons, text="Forcer ce modèle",
-              command=on_force).pack(side="left", padx=6)
-    tk.Button(adv_buttons, text="Revenir à la décision automatique",
-              command=on_auto).pack(side="left", padx=6)
+    button(adv_card, "Forcer ce modèle", on_force).pack(fill="x", pady=(0, 6))
+    button(adv_card, "Décision automatique", on_auto).pack(fill="x")
 
-    def toggle_advanced() -> None:
-        if advanced.winfo_ismapped():
-            advanced.pack_forget()
-            toggle.configure(text="Avancé : forcer un autre modèle ▸")
-        else:
-            advanced.pack(fill="x", padx=12, pady=4)
-            toggle.configure(text="Avancé : forcer un autre modèle ▾")
-
-    toggle = tk.Button(root, text="Avancé : forcer un autre modèle ▸",
-                       command=toggle_advanced)
-    toggle.pack(pady=6)
+    def poll_events() -> None:
+        try:
+            while True:
+                kind, payload = events.get_nowait()
+                if kind == "log":
+                    log(payload)
+                elif kind == "done":
+                    state["busy"] = False
+                    progress.stop()
+                    refresh()
+                    messagebox.showinfo(APP_NAME, payload)
+                elif kind == "error":
+                    state["busy"] = False
+                    progress.stop()
+                    refresh()
+                    log(f"ERREUR : {payload}")
+                    messagebox.showerror(APP_NAME, payload)
+        except queue.Empty:
+            pass
+        root.after(120, poll_events)
 
     refresh()
+    log("Prêt. La cible ci-dessus a été décidée automatiquement ; "
+        "ajuste les options si besoin, puis lance.")
+    root.after(120, poll_events)
     root.mainloop()
     return 0
 
 
 # ---------------------------------------------------------------------- CLI
 
-def main(argv: list[str] | None = None) -> int:
-    argv = list(sys.argv[1:] if argv is None else argv)
-    if argv[:1] == ["--run-builder"]:
-        # Mode caché de l'exe onefile : exécute build-efi.py de hao
-        # avec le Python embarqué, arguments transmis tels quels.
-        import runpy
-        script, rest = argv[1], argv[2:]
-        sys.argv = [script] + rest
-        runpy.run_path(script, run_name="__main__")
-        return 0
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="PTech-EFI-Creator",
         description="Détecte le hardware, décide seul de la cible Mac, "
@@ -1206,7 +1689,62 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--list-models", action="store_true",
                         help="liste les modèles du catalogue")
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
-    args = parser.parse_args(argv)
+    parser.add_argument("--verbose", action="store_true", default=None,
+                        help="boot verbose (-v dans boot-args)")
+    parser.add_argument("--no-verbose", dest="verbose", action="store_false",
+                        help="retirer -v des boot-args")
+    parser.add_argument("--debug", action="store_true", default=None,
+                        help="debug OpenCore (AppleDebug/Panic, debug=0x100)")
+    parser.add_argument("--no-debug", dest="debug", action="store_false",
+                        help="debug OpenCore désactivé")
+    parser.add_argument("--hide-verbose", action="store_true",
+                        help="HideVerbose=true sur les drivers UEFI")
+    picker = parser.add_mutually_exclusive_group()
+    picker.add_argument("--show-picker", dest="show_picker",
+                        action="store_true", default=None,
+                        help="afficher le picker OpenCore au boot")
+    picker.add_argument("--no-picker", dest="show_picker",
+                        action="store_false", help="masquer le picker")
+    parser.add_argument("--picker-timeout", type=int, default=None,
+                        help="timeout du picker en secondes (0-600)")
+    parser.add_argument("--sip", choices=list(SIP_VALUES), default="unchanged",
+                        help="niveau SIP (csr-active-config)")
+    parser.add_argument("--secure-boot-model", default=None,
+                        help="Misc.Security.SecureBootModel (ex. Default, Disabled)")
+    parser.add_argument("--scan-policy", choices=list(SCAN_POLICIES),
+                        default="all",
+                        help="volumes scannés par le picker")
+    return parser
+
+
+def options_from_args(args) -> EfiOptions:
+    """Options EFI depuis la CLI (défauts = ne pas toucher au builder,
+    sauf HideVerbose=false exigé par OpenCore 1.0.8)."""
+    return EfiOptions(
+        verbose=args.verbose,
+        debug=args.debug,
+        hide_verbose=bool(args.hide_verbose),
+        show_picker=args.show_picker,
+        picker_timeout=args.picker_timeout,
+        sip=args.sip,
+        secure_boot_model=args.secure_boot_model,
+        scan_policy=args.scan_policy,
+    ).validate()
+
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--run-builder"]:
+        # Mode caché de l'exe onefile : exécute build-efi.py de hao
+        # avec le Python embarqué, arguments transmis tels quels.
+        import runpy
+        install_builder_stubs()
+        script, rest = argv[1], argv[2:]
+        sys.argv = [script] + rest
+        runpy.run_path(script, run_name="__main__")
+        return 0
+    args = build_parser().parse_args(argv)
 
     catalog = load_catalog()
     if args.list_models:
@@ -1217,6 +1755,11 @@ def main(argv: list[str] | None = None) -> int:
     if not (args.detect or args.model or args.dry_run or args.prepare or args.out):
         return run_gui(catalog)
 
+    try:
+        options = options_from_args(args)
+    except ValueError as exc:
+        print(f"ERREUR : {exc}", file=sys.stderr)
+        return 2
     hw = detect_hardware()
     print(hw.report(), end="")
     # Sans --model : décision automatique. Avec : override explicite.
@@ -1235,7 +1778,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.prepare:
         out_dir = args.out or Path.cwd() / "PTech-kit"
         try:
-            prepare_kit(entry, hw, out_dir, dry_run=args.dry_run, proposal=proposal)
+            prepare_kit(entry, hw, out_dir, dry_run=args.dry_run, proposal=proposal,
+                        options=options)
         except Exception as exc:
             print(f"ERREUR : {exc}", file=sys.stderr)
             return 1
@@ -1245,7 +1789,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     out_dir = args.out or Path.cwd() / "PTech-EFI"
     try:
-        generate_efi(entry, hw, out_dir, proposal=proposal)
+        generate_efi(entry, hw, out_dir, proposal=proposal, options=options)
     except Exception as exc:
         print(f"ERREUR : {exc}", file=sys.stderr)
         return 1
