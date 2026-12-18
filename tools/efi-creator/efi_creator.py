@@ -56,6 +56,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -1694,7 +1695,13 @@ def _download_unverified(url: str, dest: Path, log=print) -> Path:
     if offset:
         request.add_header("Range", f"bytes={offset}-")
     log(f"Téléchargement : {dest.name}")
-    with urllib.request.urlopen(request) as response:
+    try:
+        response_ctx = urllib.request.urlopen(request)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(
+            f"Téléchargement {dest.name} : HTTP {exc.code} "
+            f"{exc.reason} sur {url}") from exc
+    with response_ctx as response:
         append = offset > 0 and getattr(response, "status", 200) == 206
         with part.open("ab" if append else "wb") as handle:
             shutil.copyfileobj(response, handle, length=1024 * 1024)
@@ -1794,16 +1801,16 @@ KEXT_CATALOG = [
      "min_kernel": "10.0.0", "max_kernel": ""},
     {"name": "IntelBluetoothFirmware",
      "repo": "OpenIntelWireless/IntelBluetoothFirmware",
-     "asset_pattern": "*IntelBluetoothFirmware*.zip", "version": "2.4.0",
+     "asset_pattern": "IntelBluetooth-v2.4.0.zip", "version": "v2.4.0",
      "role": "firmware Bluetooth Intel",
      "min_kernel": "19.0.0", "max_kernel": ""},
     {"name": "IntelBTPatcher",
      "repo": "OpenIntelWireless/IntelBluetoothFirmware",
-     "asset_pattern": "*IntelBluetoothFirmware*.zip", "version": "2.4.0",
+     "asset_pattern": "IntelBluetooth-v2.4.0.zip", "version": "v2.4.0",
      "role": "patch Bluetooth Intel (apres firmware)",
      "min_kernel": "19.0.0", "max_kernel": ""},
     {"name": "BlueToolFixup", "repo": "acidanthera/BrcmPatchRAM",
-     "asset_pattern": "BrcmPatchRAM-*-RELEASE.zip", "version": "2.7.2",
+     "asset_pattern": "BrcmPatchRAM-2.7.2-RELEASE.zip", "version": "2.7.2",
      "role": "stack Bluetooth Monterey+ (BlueTool)",
      "min_kernel": "21.0.0", "max_kernel": ""},
     {"name": "USBToolBox", "repo": "USBToolBox/kext",
@@ -2680,8 +2687,14 @@ def resolve_kext_asset(kext: dict, macos: dict | None = None,
         api, headers={"Accept": "application/vnd.github+json",
                       "User-Agent": "PTech-EFI-Creator"})
     open_fn = opener or urllib.request.urlopen
-    with open_fn(request) as response:
-        release = json.loads(response.read().decode("utf-8"))
+    try:
+        with open_fn(request) as response:
+            release = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(
+            f"{kext['name']} {kext['version']} : HTTP {exc.code} "
+            f"{exc.reason} sur {api} (tag/asset introuvable, "
+            f"motif {_kext_asset_patterns(kext, macos)})") from exc
     assets = [a for a in release.get("assets", [])
               if a["name"].lower().endswith(".zip")
               and "debug" not in a["name"].lower()
@@ -2743,12 +2756,21 @@ def install_kexts(esp: Path, entry: dict, log=print, wifi: bool = False,
         decisions = [KextDecision(k["name"], k["role"], kext=k)
                      for k in kexts_for_macos(entry, wifi=wifi,
                                               ethernet=ethernet)]
+    asset_cache: dict[tuple, str] = {}
     for decision in decisions:
         if decision.kext is None:
             continue
         kext = decision.kext
         log(f"Kext décidé : {decision.line()}")
-        url = resolve_kext_asset(kext, macos=entry)
+        cache_key = (kext["repo"], kext["version"],
+                     tuple(_kext_asset_patterns(kext, entry)))
+        url = asset_cache.get(cache_key)
+        if url is None:
+            url = resolve_kext_asset(kext, macos=entry)
+            asset_cache[cache_key] = url
+        else:
+            log(f"Cache partagé : {Path(urllib.parse.urlparse(url).path).name} "
+                f"(même asset que le kext précédent)")
         zip_path = cache / Path(urllib.parse.urlparse(url).path).name
         if not zip_path.is_file():
             _download_unverified(url, zip_path, log)

@@ -868,6 +868,37 @@ class TestSelectionAssetKext(unittest.TestCase):
                  "SMCAMDProcessor-0.7.2f1-RELEASE.zip"]))
         self.assertIn("RELEASE", url)
 
+    def test_intel_bluetooth_asset_exact_partage(self):
+        assets = ["IntelBluetooth-v2.4.0.zip",
+                  "IntelBluetoothFirmware-v2.4.0.zip"]
+        for name in ("IntelBluetoothFirmware", "IntelBTPatcher"):
+            kext = self._kext(name)
+            self.assertEqual(kext["version"], "v2.4.0")
+            url = ec.resolve_kext_asset(kext, opener=self._opener(assets))
+            self.assertTrue(url.endswith("IntelBluetooth-v2.4.0.zip"))
+
+    def test_bluetoolfixup_asset_brcmpatchram_exact(self):
+        kext = self._kext("BlueToolFixup")
+        self.assertEqual(kext["version"], "2.7.2")
+        url = ec.resolve_kext_asset(kext, opener=self._opener(
+            ["BrcmPatchRAM-2.7.2-DEBUG.zip",
+             "BrcmPatchRAM-2.7.2-RELEASE.zip"]))
+        self.assertTrue(url.endswith("BrcmPatchRAM-2.7.2-RELEASE.zip"))
+
+    def test_404_erreur_explicite_avec_url(self):
+        import urllib.error
+        def opener(request):
+            raise urllib.error.HTTPError(
+                request.full_url, 404, "Not Found", None, None)
+        with self.assertRaises(RuntimeError) as ctx:
+            ec.resolve_kext_asset(self._kext("IntelBluetoothFirmware"),
+                                  opener=opener)
+        message = str(ctx.exception)
+        self.assertIn("404", message)
+        self.assertIn("IntelBluetoothFirmware", message)
+        self.assertIn("api.github.com/repos/OpenIntelWireless/"
+                      "IntelBluetoothFirmware/releases/tags/v2.4.0", message)
+
     def test_aucun_motif_erreur_explicite(self):
         with self.assertRaises(RuntimeError):
             ec.resolve_kext_asset(
