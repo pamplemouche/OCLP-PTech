@@ -124,9 +124,16 @@ jobs:
           find esp -type f | sort
           cat base-efi.json
 
+      - name: Retirer les binaires Apple de l'ESP pristine
+        run: |
+          # L'ESP de référence contient EFI/APPLE (Firmware.scap, boot.efi) :
+          # jamais redistribués, on les retire avant packaging.
+          rm -rf esp/EFI/APPLE
+          find esp -type f | sort
+
       - name: Garde-fou — aucun binaire Apple dans l'EFI
         run: |
-          if find esp -path "*CoreServices/boot.efi" | grep -q .; then
+          if find esp \( -path "*CoreServices/boot.efi" -o -path "*/APPLE/*" \) | grep -q .; then
             echo "ERREUR : boot.efi Apple présent, artifact refusé"
             exit 1
           fi
