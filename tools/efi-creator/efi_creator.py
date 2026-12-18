@@ -59,7 +59,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 APP_NAME = "PTech EFI Creator"
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 
 # Pièces épinglées (mêmes pins que golden/ du repo OCLP-PTech).
 OPENCORE_VERSION = "1.0.8"
@@ -1942,15 +1942,17 @@ def run_gui(catalog: dict) -> int:
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
-    BG, CARD, CARD2 = "#101418", "#1a2027", "#222a33"
-    TEXT, MUTED, ACCENT = "#e8edf2", "#9aa7b4", "#4da3ff"
-    GREEN, AMBER, RED = "#3fb96f", "#e0a63c", "#e05656"
+    BG, CARD, CARD2 = "#0a0d12", "#141a22", "#1d2530"
+    SIDEBAR, BORDER = "#0e1219", "#26313f"
+    TEXT, MUTED, ACCENT = "#eef3f8", "#93a3b5", "#5b8cff"
+    ACCENT2 = "#8b5cf6"
+    GREEN, AMBER, RED = "#34d399", "#fbbf24", "#f87171"
     FONT = "Segoe UI"
 
     root = tk.Tk()
     root.title(f"{APP_NAME} {VERSION}")
-    root.geometry("900x780")
-    root.minsize(820, 700)
+    root.geometry("1060x820")
+    root.minsize(940, 720)
     root.configure(bg=BG)
 
     style = ttk.Style(root)
@@ -1963,18 +1965,38 @@ def run_gui(catalog: dict) -> int:
     style.configure("TSpinbox", fieldbackground=CARD2, background=CARD2,
                     foreground=TEXT, arrowcolor=TEXT)
     style.configure("Horizontal.TProgressbar", background=ACCENT,
-                    troughcolor=CARD2, bordercolor=CARD2)
+                    troughcolor=CARD2, bordercolor=BORDER, thickness=8)
+    for wname in ("TCombobox", "TSpinbox"):
+        style.map(wname, fieldbackground=[("readonly", CARD2)],
+                  foreground=[("readonly", TEXT)])
+        style.configure(wname, bordercolor=BORDER, relief="flat",
+                        padding=6, font=(FONT, 10))
+    style.configure("Vertical.TScrollbar", background=CARD2,
+                    troughcolor=BG, bordercolor=BG, arrowcolor=MUTED)
+    root.option_add("*TCombobox*Listbox.background", CARD2)
+    root.option_add("*TCombobox*Listbox.foreground", TEXT)
+    root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
 
     hw = detect_hardware()
     state = {"proposal": decide_target(hw, catalog), "busy": False}
     events: queue.Queue = queue.Queue()
 
     def card(parent, title):
-        frame = tk.Frame(parent, bg=CARD, highlightbackground="#2c3642",
-                         highlightthickness=1, padx=14, pady=10)
-        tk.Label(frame, text=title, bg=CARD, fg=MUTED,
-                 font=(FONT, 9, "bold")).pack(anchor="w", pady=(0, 6))
+        outer = tk.Frame(parent, bg=BORDER, padx=1, pady=1)
+        frame = tk.Frame(outer, bg=CARD, padx=16, pady=12)
+        frame.pack(fill="both", expand=True)
+        head = tk.Frame(frame, bg=CARD)
+        head.pack(fill="x", pady=(0, 8))
+        tk.Frame(head, bg=ACCENT, width=3, height=14).pack(side="left",
+                                                           padx=(0, 8))
+        tk.Label(head, text=title, bg=CARD, fg=TEXT,
+                 font=(FONT, 9, "bold")).pack(side="left")
+        # les enfants se packent dans frame ; outer porte la bordure fine
+        frame.outer = outer  # type: ignore[attr-defined]
         return frame
+
+    def pack_card(frame, **kw):
+        frame.outer.pack(**kw)
 
     def label(parent, text, size=10, color=TEXT, bold=False, **kw):
         return tk.Label(parent, text=text, bg=parent["bg"], fg=color,
@@ -1982,38 +2004,70 @@ def run_gui(catalog: dict) -> int:
                         justify="left", anchor="w", **kw)
 
     def button(parent, text, command, primary=False):
-        return tk.Button(
+        btn = tk.Button(
             parent, text=text, command=command, relief="flat", cursor="hand2",
+            borderwidth=0, highlightthickness=0,
             font=(FONT, 11, "bold" if primary else "normal"),
             bg=ACCENT if primary else CARD2,
             fg="#ffffff" if primary else TEXT,
-            activebackground="#3b8ae0" if primary else "#2c3642",
-            activeforeground="#ffffff", padx=14, pady=8)
+            activebackground=ACCENT2 if primary else "#283444",
+            activeforeground="#ffffff", padx=18, pady=10,
+            disabledforeground=MUTED)
+        base = ACCENT if primary else CARD2
+        hover = ACCENT2 if primary else "#283444"
+        btn.bind("<Enter>", lambda _e: btn.configure(bg=hover)
+                 if str(btn["state"]) == "normal" else None)
+        btn.bind("<Leave>", lambda _e: btn.configure(bg=base))
+        return btn
 
     def check(parent, text, variable):
         return tk.Checkbutton(
             parent, text=text, variable=variable, bg=CARD, fg=TEXT,
-            selectcolor=CARD2, activebackground=CARD, activeforeground=TEXT,
-            font=(FONT, 10), anchor="w")
+            selectcolor=ACCENT, activebackground=CARD, activeforeground=TEXT,
+            font=(FONT, 10), anchor="w", pady=3, cursor="hand2")
 
-    # --- en-tête ------------------------------------------------------
-    header = tk.Frame(root, bg=BG)
-    header.pack(fill="x", padx=18, pady=(14, 8))
-    label(header, APP_NAME, size=20, bold=True).pack(side="left")
-    label(header, f"  v{VERSION} · OpenCore {OPENCORE_VERSION} · Golden Gate",
+    # --- sidebar -------------------------------------------------------
+    sidebar = tk.Frame(root, bg=SIDEBAR, width=196)
+    sidebar.pack(side="left", fill="y")
+    sidebar.pack_propagate(False)
+    logo = tk.Canvas(sidebar, width=52, height=52, bg=SIDEBAR,
+                     highlightthickness=0)
+    logo.pack(anchor="w", padx=20, pady=(22, 6))
+    logo.create_oval(2, 2, 50, 50, fill=ACCENT, outline="")
+    logo.create_text(26, 27, text="P", fill="#ffffff",
+                     font=(FONT, 24, "bold"))
+    label(sidebar, "PTech", size=19, bold=True).pack(anchor="w", padx=20)
+    label(sidebar, "EFI Creator", size=11, color=MUTED).pack(
+        anchor="w", padx=20, pady=(0, 4))
+    label(sidebar, f"v{VERSION}", size=9, color=ACCENT).pack(
+        anchor="w", padx=20, pady=(0, 22))
+    for nav in ("Hardware", "Cible", "macOS", "Kexts décidés",
+                "Options", "Journal"):
+        item = label(sidebar, nav, size=10, color=MUTED)
+        item.pack(anchor="w", padx=20, pady=5)
+    label(sidebar, f"OpenCore {OPENCORE_VERSION}\nGolden Gate",
+          size=9, color=MUTED).pack(side="bottom", anchor="w",
+                                     padx=20, pady=20)
+
+    main_area = tk.Frame(root, bg=BG)
+    main_area.pack(side="left", fill="both", expand=True)
+    header = tk.Frame(main_area, bg=BG)
+    header.pack(fill="x", padx=22, pady=(18, 10))
+    label(header, "Créer ton EFI", size=20, bold=True).pack(side="left")
+    label(header, "  décision automatique, kexts automatiques",
           size=10, color=MUTED).pack(side="left", pady=(8, 0))
 
-    body = tk.Frame(root, bg=BG)
-    body.pack(fill="both", expand=True, padx=18)
+    body = tk.Frame(main_area, bg=BG)
+    body.pack(fill="both", expand=True, padx=22, pady=(0, 16))
     left = tk.Frame(body, bg=BG)
     left.pack(side="left", fill="both", expand=True, padx=(0, 8))
-    right = tk.Frame(body, bg=BG, width=330)
+    right = tk.Frame(body, bg=BG, width=340)
     right.pack(side="right", fill="y", padx=(8, 0))
     right.pack_propagate(False)
 
     # --- carte hardware ----------------------------------------------
     hw_card = card(left, "HARDWARE DÉTECTÉ")
-    hw_card.pack(fill="x", pady=(0, 10))
+    pack_card(hw_card, fill="x", pady=(0, 10))
     if hw.available:
         rows = [("Modèle SMBIOS", hw.smbios_model or "inconnu"),
                 ("Fabricant", hw.manufacturer or "inconnu"),
@@ -2033,7 +2087,7 @@ def run_gui(catalog: dict) -> int:
 
     # --- carte cible décidée ------------------------------------------
     target_card = card(left, "CIBLE DÉCIDÉE AUTOMATIQUEMENT")
-    target_card.pack(fill="x", pady=(0, 10))
+    pack_card(target_card, fill="x", pady=(0, 10))
     target_title = label(target_card, "", size=15, bold=True)
     target_title.pack(anchor="w")
     status_label = label(target_card, "", size=10, bold=True)
@@ -2047,12 +2101,13 @@ def run_gui(catalog: dict) -> int:
 
     # --- sortie + actions ---------------------------------------------
     out_card = card(left, "DOSSIER DE SORTIE")
-    out_card.pack(fill="x", pady=(0, 10))
+    pack_card(out_card, fill="x", pady=(0, 10))
     out_var = tk.StringVar(value=str(Path.home() / "PTech-EFI"))
     out_row = tk.Frame(out_card, bg=CARD)
     out_row.pack(fill="x")
     tk.Entry(out_row, textvariable=out_var, bg=CARD2, fg=TEXT,
-             insertbackground=TEXT, relief="flat",
+             insertbackground=TEXT, relief="flat", highlightthickness=1,
+             highlightbackground=BORDER, highlightcolor=ACCENT,
              font=(FONT, 10)).pack(side="left", fill="x", expand=True,
                                     ipady=6, padx=(0, 8))
     button(out_row, "Parcourir…",
@@ -2064,17 +2119,25 @@ def run_gui(catalog: dict) -> int:
 
     # --- journal + progression ----------------------------------------
     log_card = card(left, "JOURNAL")
-    log_card.pack(fill="both", expand=True)
-    log_box = tk.Text(log_card, height=8, wrap="word", bg="#0c0f12",
-                      fg="#c9d4df", relief="flat", font=("Consolas", 9))
-    log_box.pack(fill="both", expand=True)
+    pack_card(log_card, fill="both", expand=True)
+    log_wrap = tk.Frame(log_card, bg=CARD)
+    log_wrap.pack(fill="both", expand=True)
+    log_box = tk.Text(log_wrap, height=8, wrap="word", bg="#070a0e",
+                      fg="#c9d4df", relief="flat", font=("Consolas", 9),
+                      padx=10, pady=8, insertbackground=TEXT)
+    log_scroll = ttk.Scrollbar(log_wrap, orient="vertical",
+                               command=log_box.yview,
+                               style="Vertical.TScrollbar")
+    log_box.configure(yscrollcommand=log_scroll.set)
+    log_box.pack(side="left", fill="both", expand=True)
+    log_scroll.pack(side="right", fill="y")
     progress = ttk.Progressbar(log_card, mode="indeterminate",
                                style="Horizontal.TProgressbar")
     progress.pack(fill="x", pady=(8, 0))
 
     # --- version macOS + kexts + BaseSystem ---------------------------
     mac_card = card(right, "VERSION macOS")
-    mac_card.pack(fill="x", pady=(0, 10))
+    pack_card(mac_card, fill="x", pady=(0, 10))
     macos_var = tk.StringVar(value=macos_label(MACOS_VERSIONS[-1]))
     ttk.Combobox(mac_card, textvariable=macos_var, state="readonly",
                  values=[macos_label(e) for e in MACOS_VERSIONS]
@@ -2120,7 +2183,7 @@ def run_gui(catalog: dict) -> int:
 
     # --- options (visibles, secondaires) ------------------------------
     opt_card = card(right, "OPTIONS EFI")
-    opt_card.pack(fill="x", pady=(0, 10))
+    pack_card(opt_card, fill="x", pady=(0, 10))
     verbose_var = tk.BooleanVar(value=False)
     debug_var = tk.BooleanVar(value=False)
     hide_verbose_var = tk.BooleanVar(value=False)
@@ -2171,7 +2234,7 @@ def run_gui(catalog: dict) -> int:
 
     # --- avancé : override modèle --------------------------------------
     adv_card = card(right, "AVANCÉ — FORCER UN MODÈLE")
-    adv_card.pack(fill="x")
+    pack_card(adv_card, fill="x")
     labels = [f"{e['model']} — {e['name']} [{e['status']}]"
               for e in catalog["models"]]
     combo = ttk.Combobox(adv_card, values=labels, state="readonly")
