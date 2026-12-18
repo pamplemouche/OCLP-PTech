@@ -1,0 +1,44 @@
+name: OCLP-PTech — macOS Installer
+on:
+  workflow_dispatch:
+  push:
+    paths: ["oclp_r/**","golden/**","scripts/build_macos_app.py",".github/workflows/oclp-ptech-macos.yml"]
+permissions: {contents: read}
+jobs:
+  build-macos:
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - name: Dependencies (wxPython like Dortania)
+        run: |
+          python -m pip install --upgrade pip pyinstaller wxPython packaging
+          if [ -f requirements.txt ]; then pip install -r requirements.txt || true; fi
+          python -c "import wx; print(wx.__version__)"
+      - name: Tests Golden Gate
+        run: python -m unittest discover -s golden/tests -v
+      - name: Build OCLP-PTech.app (Golden Gate button included)
+        run: python scripts/build_macos_app.py
+      - name: Package DMG + PKG like Dortania
+        run: |
+          mkdir -p dist/dmg && cp -R dist/OCLP-PTech.app dist/dmg/
+          ln -s /Applications dist/dmg/Applications
+          hdiutil create -volname "OCLP-PTech" -srcfolder dist/dmg -ov -format UDZO dist/OCLP-PTech.dmg
+          pkgbuild --component dist/OCLP-PTech.app --install-location /Applications dist/OCLP-PTech.pkg
+          cd dist && shasum -a 256 OCLP-PTech.dmg OCLP-PTech.pkg | tee OCLP-PTech-macos.sha256 && ls -lh
+      - name: Smoke test app bundle
+        run: |
+          test -x dist/OCLP-PTech.app/Contents/MacOS/OCLP-PTech
+          codesign --verify --deep --strict dist/OCLP-PTech.app || true
+          find dist/OCLP-PTech.app -iname "*golden*" | head
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OCLP-PTech-macOS
+          path: |
+            dist/OCLP-PTech.dmg
+            dist/OCLP-PTech.pkg
+            dist/OCLP-PTech-macos.sha256
+          if-no-files-found: error
+          retention-days: 30
