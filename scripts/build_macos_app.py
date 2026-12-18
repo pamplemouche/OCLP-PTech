@@ -15,6 +15,7 @@ for d in ["golden","payloads","oclp_r"]:
     if (ROOT/d).exists(): cmd += ["--add-data",f"{ROOT/d}:{d}"]
 for f in ["requirements.txt","payloads.dmg"]:
     if (ROOT/f).exists(): cmd += ["--add-data",f"{ROOT/f}:."]
+cmd += ["--target-arch", __import__("os").environ.get("PTECH_TARGET_ARCH","x86_64")]
 cmd.append(str(entry))
 print("+"," ".join(cmd)); subprocess.check_call(cmd,cwd=ROOT)
 app=ROOT/"dist/OCLP-PTech.app"
