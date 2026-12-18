@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """PTech EFI Creator — crée l'EFI de base Golden Gate (macOS 27) sous Windows.
 
-Détecte le hardware (sous Boot Camp, le SMBIOS donne le modèle Mac,
-ex. MacBookPro9,2), propose la cible du catalogue, télécharge les
+Détecte le hardware et DÉCIDE SEUL de la cible : vrai Mac (SMBIOS,
+ex. MacBookPro9,2 sous Boot Camp) = ce modèle ; PC/hackintosh =
+cible Mac la plus proche par génération CPU + GPU, avec justification
+affichée. Choisir un modèle à la main n'est qu'un override avancé
+(--model), jamais l'étape par défaut. Télécharge ensuite les
 pièces épinglées (OpenCore, source OCLP, hao) en vérifiant les
 sha256 connus, puis lance le builder EFI de hao
 (release/stages/build-efi.py) avec le Python embarqué.
@@ -22,7 +25,7 @@ Usage :
   PTech-EFI-Creator.exe --detect        détection hardware seule
   PTech-EFI-Creator.exe --model MacBookPro9,2 --out D:\\EFI-test
   PTech-EFI-Creator.exe --dry-run       tout sauf génération
-  PTech-EFI-Creator.exe --prepare --model MacBookPro9,2 --out D:/kit
+  PTech-EFI-Creator.exe --prepare --out D:/kit
                                         kit d'installation complète :
                                         3 pièces Apple vérifiées + EFI
                                         + finish-on-mac.command
@@ -47,7 +50,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 APP_NAME = "PTech EFI Creator"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 # Pièces épinglées (mêmes pins que golden/ du repo OCLP-PTech).
 OPENCORE_VERSION = "1.0.8"
@@ -182,7 +185,8 @@ def detect_hardware() -> Hardware:
         return Hardware(
             available=False,
             reason=f"système {platform.system()} : la détection automatique "
-                   "est prévue sous Windows (Boot Camp). Choix manuel du modèle.",
+                   "est prévue sous Windows (Boot Camp) : sans hardware détecté, "
+                   "la décision automatique est impossible (override --model).",
         )
     try:
         proc = subprocess.run(
@@ -204,17 +208,99 @@ def detect_hardware() -> Hardware:
 
 
 # ----------------------------------------------------------------- mapping
+#
+# Décision automatique de la cible. L'utilisateur ne choisit PAS un
+# vieux modèle dans une liste : l'app lit le hardware et décide.
+#
+# 1. Vrai Mac (SMBIOS = modèle Mac du catalogue) : cible = ce modèle.
+#    Modèle bloqué (T2, non-Metal) ou absent du catalogue : dit
+#    clairement, aucune génération automatique.
+# 2. PC / hackintosh : cible Mac la plus proche par génération CPU
+#    et famille GPU (table AUTO_TARGETS ci-dessous), justification
+#    affichée, ex. "CPU Ivy Bridge + HD 4000 -> cible MacBookPro9,2".
+#    Hors mbp92, la cible est générée et "untested" : point de départ
+#    expérimental, jamais une promesse de boot.
+# 3. Hardware non supporté (Sandy Bridge/non-Metal, CPU AMD, Intel
+#    10e génération et +, GPU NVIDIA Maxwell/Pascal/RTX, Iris Xe) :
+#    blocage explicite avec la raison, pas de cible inventée.
+# 4. --model / "Avancé" dans la GUI : override manuel explicite,
+#    secondaire, jamais le parcours par défaut.
 
 # Génération CPU Intel d'après le nom commercial (heuristique affichée
-# comme telle ; sert uniquement à proposer une cible proche).
+# comme telle). L'ordre compte : 10xxx+ avant 1xxx, etc.
 CPU_GENERATIONS = [
-    (re.compile(r"i[3579]-[23]\d{3}"), "ivy-bridge"),
+    (re.compile(r"i[3579]-1[0-4]\d{3}"), "trop-recent"),
+    (re.compile(r"i[3579]-2\d{3}"), "sandy-bridge"),
+    (re.compile(r"i[3579]-3\d{3}"), "ivy-bridge"),
     (re.compile(r"i[3579]-4\d{3}"), "haswell"),
     (re.compile(r"i[3579]-5\d{3}|Core M-5Y"), "broadwell"),
     (re.compile(r"i[3579]-6\d{3}|Core m[357]-6Y"), "skylake"),
     (re.compile(r"i[3579]-7\d{3}"), "kaby-lake"),
-    (re.compile(r"i[3579]-8\d{3}|i[3579]-9\d{3}"), "coffee-lake"),
+    (re.compile(r"i[3579]-[89]\d{3}"), "coffee-lake"),
 ]
+CPU_LABELS = {
+    "sandy-bridge": "Sandy Bridge", "ivy-bridge": "Ivy Bridge",
+    "haswell": "Haswell", "broadwell": "Broadwell",
+    "skylake": "Skylake", "kaby-lake": "Kaby Lake",
+    "coffee-lake": "Coffee Lake", "trop-recent": "Intel récent (10e gén. +)",
+}
+
+# Famille GPU d'après le nom WMI. (motif, famille, libellé court)
+GPU_FAMILIES = [
+    (re.compile(r"HD Graphics 3000|HD Graphics 2000", re.I), "non-metal", "HD 3000 (non-Metal)"),
+    (re.compile(r"HD Graphics 4000", re.I), "intel-ivb", "HD 4000"),
+    (re.compile(r"Iris Pro Graphics 5200|Iris Graphics 5100|HD Graphics (4400|4600|5000)", re.I), "intel-haswell", "Iris/HD Haswell"),
+    (re.compile(r"Iris Pro Graphics 6200|Iris Graphics 6100|HD Graphics (5300|5500|6000)", re.I), "intel-broadwell", "Iris/HD Broadwell"),
+    (re.compile(r"Iris Graphics 5[45]0|HD Graphics (515|520|530)", re.I), "intel-skylake", "Iris/HD Skylake"),
+    (re.compile(r"UHD Graphics 6(10|20|30)", re.I), "intel-coffee", "UHD 630"),
+    (re.compile(r"Iris Plus Graphics 6[45]0|HD Graphics (615|620|630)", re.I), "intel-kaby", "Iris/HD Kaby Lake"),
+    (re.compile(r"Iris Xe|UHD Graphics 7\d\d", re.I), "trop-recent", "Iris Xe / UHD 7xx"),
+    (re.compile(r"GeForce (GT ?[67]\d\d|GTX ?[67]\d\d)", re.I), "kepler", "NVIDIA Kepler"),
+    (re.compile(r"GeForce (GTX ?(9\d\d|1[0-9]\d\d)|RTX)", re.I), "nvidia-non-supporte", "NVIDIA Maxwell/Pascal/RTX"),
+    (re.compile(r"Radeon (RX ?[45]\d\d|Pro (4[0-9][0-9]|5[0-9][0-9]))", re.I), "amd-polaris", "AMD Polaris"),
+    (re.compile(r"Radeon (R[79]|HD ?[78]\d\d\d)", re.I), "amd-gcn", "AMD GCN"),
+    (re.compile(r"Radeon RX ?[56]\d\d\d", re.I), "amd-rdna", "AMD RDNA"),
+]
+
+# Table de décision PC -> cible Mac la plus proche.
+# (génération CPU, famille GPU) -> modèle du catalogue.
+# Repli par génération seule dans AUTO_FALLBACK si le GPU est inconnu.
+AUTO_TARGETS = {
+    ("ivy-bridge", "intel-ivb"): "MacBookPro9,2",       # prouvée (hao)
+    ("ivy-bridge", "kepler"): "MacBookPro9,1",
+    ("haswell", "intel-haswell"): "MacBookPro11,1",
+    ("haswell", "kepler"): "MacBookPro11,3",
+    ("broadwell", "intel-broadwell"): "MacBookPro12,1",
+    ("skylake", "intel-skylake"): "MacBookPro13,1",
+    ("skylake", "amd-polaris"): "MacBookPro13,3",
+    ("skylake", "amd-gcn"): "iMac17,1",
+    ("kaby-lake", "intel-kaby"): "MacBookPro14,1",
+    ("kaby-lake", "amd-polaris"): "MacBookPro14,3",
+    ("coffee-lake", "intel-coffee"): "iMac19,1",
+    ("coffee-lake", "amd-polaris"): "iMac19,1",
+}
+AUTO_FALLBACK = {
+    "ivy-bridge": "MacBookPro9,2",
+    "haswell": "MacBookPro11,1",
+    "broadwell": "MacBookPro12,1",
+    "skylake": "MacBookPro13,1",
+    "kaby-lake": "MacBookPro14,1",
+    "coffee-lake": "iMac19,1",
+}
+BLOCKED_CPU = {
+    "sandy-bridge": "CPU Sandy Bridge / GPU non-Metal : hors périmètre "
+                    "Golden Gate (Metal requis).",
+    "trop-recent": "CPU Intel 10e génération ou plus récent : aucune cible "
+                   "du catalogue (les Mac Intel récents sont T2, bloqués).",
+}
+BLOCKED_GPU = {
+    "non-metal": "GPU Intel HD 2000/3000 non-Metal : Golden Gate exige Metal.",
+    "trop-recent": "GPU Iris Xe / UHD 7xx : aucun driver Intel dans la "
+                   "route Tahoe -> Golden Gate.",
+    "nvidia-non-supporte": "GPU NVIDIA Maxwell/Pascal/RTX : pas de driver "
+                           "macOS moderne (seul Kepler survit via Tahoe).",
+    "amd-rdna": "GPU AMD RDNA : pas de cible au catalogue actuel.",
+}
 
 
 def cpu_generation(cpu_name: str) -> str | None:
@@ -224,43 +310,120 @@ def cpu_generation(cpu_name: str) -> str | None:
     return None
 
 
+def gpu_family(gpus: list[str]) -> tuple[str | None, str]:
+    """Première famille GPU reconnue, dGPU AMD/NVIDIA prioritaire sur
+    l'iGPU quand les deux sont présents (c'est elle qui décide des
+    kexts graphiques)."""
+    found = []
+    for gpu in gpus or []:
+        for pattern, family, label in GPU_FAMILIES:
+            if pattern.search(gpu):
+                found.append((family, label))
+                break
+    for family, label in found:
+        if family in ("amd-polaris", "amd-gcn", "kepler",
+                      "nvidia-non-supporte", "amd-rdna"):
+            return family, label
+    return found[0] if found else (None, "")
+
+
 @dataclass
 class Proposal:
     entry: dict | None
-    kind: str  # exact | proche | aucune
+    kind: str  # exact | proche | manuel | bloque | aucune
     warning: str = ""
+    justification: str = ""
+
+    @property
+    def blocked(self) -> bool:
+        return self.kind == "bloque"
+
+    def decision_line(self) -> str:
+        if self.entry:
+            return (f"Cible décidée : {self.entry['model']} — "
+                    f"{self.entry['name']} [{self.entry['status']}]")
+        return "Cible décidée : aucune (hardware non supporté)"
 
 
-def propose_target(hw: Hardware, catalog: dict) -> Proposal:
+def decide_target(hw: Hardware, catalog: dict,
+                  override: str | None = None) -> Proposal:
+    """Décision automatique par défaut ; override = modèle forcé."""
     models = catalog["models"]
+    if override:
+        entry = find_model(catalog, override)
+        if entry is None:
+            return Proposal(None, "aucune",
+                            f"Modèle {override} absent du catalogue (--list-models).",
+                            f"Override manuel {override} : introuvable.")
+        warn = "" if entry["status"] == "proven" else (
+            f"Cible {entry['status']} : boot macOS 27 non prouvé"
+            + (f" ({entry.get('note', 'bloqué')})" if entry["status"] == "blocked" else "")
+            + ".")
+        return Proposal(entry, "manuel", warn,
+                        f"Modèle forcé manuellement ({override}) : "
+                        "décision automatique remplacée, à tes risques.")
     if hw.is_mac:
         for entry in models:
             if entry["model"] == hw.smbios_model:
                 if entry["status"] == "blocked":
-                    return Proposal(entry, "exact",
-                                    f"{entry['model']} est hors périmètre actuel "
-                                    f"({entry.get('note', 'bloqué')}). EFI non générée "
-                                    "automatiquement ; choix manuel possible en connaissance de cause.")
+                    return Proposal(
+                        entry, "bloque",
+                        f"{entry['model']} est hors périmètre actuel "
+                        f"({entry.get('note', 'bloqué')}). Aucune génération "
+                        "automatique ; override manuel possible en "
+                        "connaissance de cause (--model).",
+                        f"SMBIOS = {hw.smbios_model} (vrai Mac), mais "
+                        "modèle bloqué au catalogue.")
                 warn = "" if entry["status"] == "proven" else (
                     f"{entry['model']} est au catalogue en statut untested : "
                     "l'EFI se génère, le boot macOS 27 n'est pas prouvé sur ce modèle.")
-                return Proposal(entry, "exact", warn)
-        return Proposal(None, "aucune",
+                return Proposal(entry, "exact", warn,
+                                f"SMBIOS = {hw.smbios_model} (vrai Mac) "
+                                f"→ cible {entry['model']}.")
+        return Proposal(None, "bloque",
                         f"Modèle Mac {hw.smbios_model} absent du catalogue : "
-                        "choisis manuellement le modèle le plus proche.")
-    # PC non-Mac ou détection indisponible : cible proche par génération.
+                        "aucune cible automatique. Override manuel (--model) "
+                        "si tu sais ce que tu fais.",
+                        f"SMBIOS = {hw.smbios_model}, hors catalogue.")
+    # PC / hackintosh : décision par génération CPU + famille GPU.
     family = cpu_generation(hw.cpu)
-    if family:
-        for entry in models:
-            if entry["family"] == family and entry["status"] != "blocked":
-                return Proposal(entry, "proche",
-                                "Ce n'est pas un Mac : rien ne prouve qu'un PC "
-                                "quelconque bootera macOS 27. Cible la plus proche "
-                                f"par génération CPU ({family}) proposée à titre "
-                                "expérimental uniquement.")
-    return Proposal(None, "aucune",
-                    "Hardware non reconnu : choix manuel du modèle requis. "
-                    "Sans Mac Intel du catalogue, aucun boot n'est promis.")
+    gpu_fam, gpu_label = gpu_family(hw.gpus)
+    if family in BLOCKED_CPU:
+        return Proposal(None, "bloque", BLOCKED_CPU[family],
+                        f"CPU {CPU_LABELS.get(family, family)} → non supporté.")
+    if gpu_fam in BLOCKED_GPU:
+        return Proposal(None, "bloque", BLOCKED_GPU[gpu_fam],
+                        f"GPU {gpu_label} → non supporté.")
+    if family is None:
+        if re.search(r"AMD|Ryzen", hw.cpu or "", re.I):
+            return Proposal(None, "bloque",
+                            "CPU AMD : aucune cible du catalogue (route "
+                            "Intel uniquement).",
+                            "CPU AMD → non supporté.")
+        return Proposal(None, "bloque",
+                        "CPU non reconnu : impossible de décider seul. "
+                        "Override manuel (--model) si tu sais ce que tu fais.",
+                        f"CPU « {hw.cpu or 'inconnu'} » non reconnu.")
+    model = AUTO_TARGETS.get((family, gpu_fam)) or AUTO_FALLBACK.get(family)
+    entry = find_model(catalog, model) if model else None
+    if entry is None:
+        return Proposal(None, "bloque",
+                        f"Aucune cible catalogue pour {family}/{gpu_fam}.",
+                        f"CPU {CPU_LABELS[family]} → aucune cible.")
+    gpu_part = f" + {gpu_label}" if gpu_label else " (GPU non reconnu, repli génération)"
+    return Proposal(
+        entry, "proche",
+        "Ce n'est pas un Mac : rien ne prouve qu'un PC quelconque bootera "
+        "macOS 27. Cible la plus proche décidée automatiquement, à titre "
+        "expérimental uniquement"
+        + ("" if entry["status"] == "proven" else
+           " ; cible générée untested, boot non prouvé") + ".",
+        f"CPU {CPU_LABELS[family]}{gpu_part} → cible {entry['model']}.")
+
+
+def propose_target(hw: Hardware, catalog: dict) -> Proposal:
+    """Compatibilité : décision automatique sans override."""
+    return decide_target(hw, catalog)
 
 
 def find_model(catalog: dict, model: str) -> dict | None:
@@ -356,7 +519,8 @@ def check_no_apple_boot_efi(esp: Path) -> None:
                 f"boot.efi Apple présent dans l'EFI générée ({path}) : sortie refusée")
 
 
-def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print) -> dict:
+def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
+                 proposal: Proposal | None = None) -> dict:
     """Télécharge les pièces épinglées et lance build-efi.py de hao."""
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -374,8 +538,13 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print) -> dict:
     target_path.write_text(
         json.dumps(target_json_for(entry), indent=1, ensure_ascii=False) + "\n",
         encoding="utf-8")
+    decision = ""
+    if proposal is not None:
+        decision = (f"\n{proposal.decision_line()}\n"
+                    f"Justification : {proposal.justification}\n")
     (out_dir / "hardware.txt").write_text(
-        hw.report() + f"\nCible : {entry['model']} ({entry['status']})\n",
+        hw.report() + decision
+        + f"Cible : {entry['model']} ({entry['status']})\n",
         encoding="utf-8")
 
     builder = hao_src / "release" / "stages" / "build-efi.py"
@@ -775,7 +944,8 @@ def print_plan(plan: dict, log=print) -> None:
 
 
 def prepare_kit(entry: dict, hw: Hardware, out_dir: Path,
-                dry_run: bool = False, log=print) -> dict:
+                dry_run: bool = False, log=print,
+                proposal: Proposal | None = None) -> dict:
     """Windows prépare tout ce qui est possible sans macOS et produit
     un kit prêt à finir en un clic sur Mac. Ne construit jamais
     l'image APFS finale : c'est le travail du Mac."""
@@ -804,7 +974,7 @@ def prepare_kit(entry: dict, hw: Hardware, out_dir: Path,
     log(f"InstallAssistant.pkg (xar) : {len(pkg_info['entries'])} entrées listées")
     log("KDK : hash vérifié seulement, ouverture du dmg sur le Mac.")
     # EFI du modèle, target et hardware à la racine du kit.
-    efi = generate_efi(entry, hw, out_dir / "efi", log=log)
+    efi = generate_efi(entry, hw, out_dir / "efi", log=log, proposal=proposal)
     shutil.copyfile(out_dir / "efi" / "target.json", out_dir / "target.json")
     shutil.copyfile(out_dir / "efi" / "hardware.txt", out_dir / "hardware.txt")
     script = out_dir / "finish-on-mac.command"
@@ -816,6 +986,10 @@ def prepare_kit(entry: dict, hw: Hardware, out_dir: Path,
         "app": f"{APP_NAME} {VERSION}",
         "model": entry["model"],
         "status": entry["status"],
+        "decision": {
+            "kind": proposal.kind if proposal else "inconnue",
+            "justification": proposal.justification if proposal else "",
+        },
         "pieces": [
             {"id": p["id"], "file": f"pieces/{p['file']}", "size": p["size"],
              "sha256": p["sha256"], "verified": p["verified"], "role": p["role"]}
@@ -847,6 +1021,11 @@ def prepare_kit(entry: dict, hw: Hardware, out_dir: Path,
 
 
 # ---------------------------------------------------------------------- GUI
+#
+# Écran principal : hardware détecté + cible DÉCIDÉE automatiquement
+# + justification + statut, boutons d'action. La sélection manuelle
+# d'un modèle est reléguée dans "Avancé : forcer un autre modèle",
+# repliée par défaut : ce n'est jamais l'étape par défaut.
 
 def run_gui(catalog: dict) -> int:
     import tkinter as tk
@@ -854,26 +1033,32 @@ def run_gui(catalog: dict) -> int:
 
     root = tk.Tk()
     root.title(f"{APP_NAME} {VERSION}")
-    root.geometry("640x560")
+    root.geometry("640x620")
     hw = detect_hardware()
-    proposal = propose_target(hw, catalog)
+    state = {"proposal": decide_target(hw, catalog)}
 
     tk.Label(root, text=APP_NAME, font=("Segoe UI", 16, "bold")).pack(pady=8)
-    info = tk.Text(root, height=9, wrap="word")
-    info.insert("1.0", hw.report()
-                + (f"\nProposition : {proposal.entry['model']} "
-                   f"({proposal.entry['status']})\n" if proposal.entry else
-                   "\nProposition : aucune, choix manuel\n")
-                + (proposal.warning + "\n" if proposal.warning else ""))
-    info.configure(state="disabled")
-    info.pack(fill="x", padx=12)
+    decision_box = tk.Text(root, height=11, wrap="word")
+    decision_box.pack(fill="x", padx=12)
 
-    tk.Label(root, text="Modèle cible :").pack(anchor="w", padx=12, pady=(10, 0))
-    labels = [f"{e['model']} — {e['name']} [{e['status']}]" for e in catalog["models"]]
-    combo = ttk.Combobox(root, values=labels, state="readonly", width=72)
-    if proposal.entry:
-        combo.current(catalog["models"].index(proposal.entry))
-    combo.pack(padx=12, fill="x")
+    def refresh() -> None:
+        proposal = state["proposal"]
+        text = hw.report() + "\n" + proposal.decision_line() + "\n"
+        if proposal.justification:
+            text += f"Justification : {proposal.justification}\n"
+        if proposal.warning:
+            text += f"Attention : {proposal.warning}\n"
+        if proposal.blocked:
+            text += ("\nHardware non supporté : les boutons sont "
+                     "désactivés. L'override avancé ci-dessous reste "
+                     "possible en connaissance de cause.\n")
+        decision_box.configure(state="normal")
+        decision_box.delete("1.0", "end")
+        decision_box.insert("1.0", text)
+        decision_box.configure(state="disabled")
+        usable = proposal.entry is not None and not proposal.blocked
+        for button in action_buttons:
+            button.configure(state="normal" if usable else "disabled")
 
     out_var = tk.StringVar(value=str(Path.home() / "PTech-EFI"))
     frame = tk.Frame(root)
@@ -884,7 +1069,7 @@ def run_gui(catalog: dict) -> int:
               command=lambda: out_var.set(
                   filedialog.askdirectory() or out_var.get())).pack(side="left")
 
-    log_box = tk.Text(root, height=10, wrap="word")
+    log_box = tk.Text(root, height=9, wrap="word")
     log_box.pack(fill="both", expand=True, padx=12, pady=6)
 
     def log(message: str) -> None:
@@ -892,15 +1077,27 @@ def run_gui(catalog: dict) -> int:
         log_box.see("end")
         root.update_idletasks()
 
-    def on_generate() -> None:
-        entry = catalog["models"][combo.current()]
+    def current_entry() -> dict | None:
+        proposal = state["proposal"]
+        entry = proposal.entry
+        if entry is None or proposal.blocked:
+            messagebox.showerror(APP_NAME, proposal.warning or
+                                 "Aucune cible utilisable.")
+            return None
         if entry["status"] == "blocked" and not messagebox.askyesno(
                 APP_NAME,
                 f"{entry['model']} est hors périmètre ({entry.get('note', 'bloqué')}).\n"
-                "Générer quand même, en connaissance de cause ?"):
+                "Continuer quand même, en connaissance de cause ?"):
+            return None
+        return entry
+
+    def on_generate() -> None:
+        entry = current_entry()
+        if entry is None:
             return
         try:
-            generate_efi(entry, hw, Path(out_var.get()), log=log)
+            generate_efi(entry, hw, Path(out_var.get()), log=log,
+                         proposal=state["proposal"])
             messagebox.showinfo(APP_NAME, "EFI de base générée.\n"
                                 "Rappel : ce n'est pas macOS 27 installé, "
                                 "et seule la cible MacBookPro9,2 est prouvée.")
@@ -909,14 +1106,12 @@ def run_gui(catalog: dict) -> int:
             messagebox.showerror(APP_NAME, str(exc))
 
     def on_prepare() -> None:
-        entry = catalog["models"][combo.current()]
-        if entry["status"] == "blocked" and not messagebox.askyesno(
-                APP_NAME,
-                f"{entry['model']} est hors périmètre ({entry.get('note', 'bloqué')}).\n"
-                "Préparer quand même, en connaissance de cause ?"):
+        entry = current_entry()
+        if entry is None:
             return
         try:
-            prepare_kit(entry, hw, Path(out_var.get()), log=log)
+            prepare_kit(entry, hw, Path(out_var.get()), log=log,
+                        proposal=state["proposal"])
             messagebox.showinfo(
                 APP_NAME,
                 "Kit d'installation préparé : pièces vérifiées + EFI.\n"
@@ -927,12 +1122,56 @@ def run_gui(catalog: dict) -> int:
             messagebox.showerror(APP_NAME, str(exc))
 
     buttons = tk.Frame(root)
-    buttons.pack(pady=10)
-    tk.Button(buttons, text="Créer l'EFI", command=on_generate,
-              font=("Segoe UI", 12, "bold")).pack(side="left", padx=6)
-    tk.Button(buttons, text="Préparer l'installation complète",
-              command=on_prepare,
-              font=("Segoe UI", 12, "bold")).pack(side="left", padx=6)
+    buttons.pack(pady=8)
+    action_buttons = [
+        tk.Button(buttons, text="Créer l'EFI", command=on_generate,
+                  font=("Segoe UI", 12, "bold")),
+        tk.Button(buttons, text="Préparer l'installation complète",
+                  command=on_prepare, font=("Segoe UI", 12, "bold")),
+    ]
+    for button in action_buttons:
+        button.pack(side="left", padx=6)
+
+    # --- Avancé : override manuel, replié par défaut -----------------
+    advanced = tk.Frame(root)
+    labels = [f"{e['model']} — {e['name']} [{e['status']}]"
+              for e in catalog["models"]]
+    combo = ttk.Combobox(advanced, values=labels, state="readonly", width=72)
+    if state["proposal"].entry:
+        combo.current(catalog["models"].index(state["proposal"].entry))
+    combo.pack(padx=12, fill="x", pady=4)
+    adv_buttons = tk.Frame(advanced)
+    adv_buttons.pack(pady=4)
+
+    def on_force() -> None:
+        entry = catalog["models"][combo.current()]
+        state["proposal"] = decide_target(hw, catalog, override=entry["model"])
+        refresh()
+        log(f"Override manuel : cible forcée {entry['model']}.")
+
+    def on_auto() -> None:
+        state["proposal"] = decide_target(hw, catalog)
+        refresh()
+        log("Retour à la décision automatique.")
+
+    tk.Button(adv_buttons, text="Forcer ce modèle",
+              command=on_force).pack(side="left", padx=6)
+    tk.Button(adv_buttons, text="Revenir à la décision automatique",
+              command=on_auto).pack(side="left", padx=6)
+
+    def toggle_advanced() -> None:
+        if advanced.winfo_ismapped():
+            advanced.pack_forget()
+            toggle.configure(text="Avancé : forcer un autre modèle ▸")
+        else:
+            advanced.pack(fill="x", padx=12, pady=4)
+            toggle.configure(text="Avancé : forcer un autre modèle ▾")
+
+    toggle = tk.Button(root, text="Avancé : forcer un autre modèle ▸",
+                       command=toggle_advanced)
+    toggle.pack(pady=6)
+
+    refresh()
     root.mainloop()
     return 0
 
@@ -951,10 +1190,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     parser = argparse.ArgumentParser(
         prog="PTech-EFI-Creator",
-        description="Crée l'EFI de base Golden Gate selon le hardware détecté.")
+        description="Détecte le hardware, décide seul de la cible Mac, "
+                    "crée l'EFI de base Golden Gate.")
     parser.add_argument("--detect", action="store_true",
-                        help="détection hardware et proposition de cible, sans génération")
-    parser.add_argument("--model", help="modèle cible du catalogue (ex. MacBookPro9,2)")
+                        help="hardware détecté + cible décidée automatiquement, sans génération")
+    parser.add_argument("--model",
+                        help="AVANCÉ : forcer un modèle du catalogue "
+                             "(override de la décision automatique)")
     parser.add_argument("--out", type=Path, help="dossier de sortie de l'EFI")
     parser.add_argument("--dry-run", action="store_true",
                         help="tout sauf téléchargement et génération")
@@ -972,33 +1214,28 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{entry['model']:<16} {entry['status']:<9} {entry['name']}")
         return 0
 
-    if not (args.detect or args.model or args.dry_run or args.prepare):
+    if not (args.detect or args.model or args.dry_run or args.prepare or args.out):
         return run_gui(catalog)
 
     hw = detect_hardware()
     print(hw.report(), end="")
-    if args.model:
-        entry = find_model(catalog, args.model)
-        if entry is None:
-            print(f"Modèle {args.model} absent du catalogue (--list-models).",
-                  file=sys.stderr)
-            return 2
-        proposal = Proposal(entry, "exact",
-                            "" if entry["status"] == "proven" else
-                            f"Cible {entry['status']} : boot macOS 27 non prouvé.")
-    else:
-        proposal = propose_target(hw, catalog)
-        entry = proposal.entry
+    # Sans --model : décision automatique. Avec : override explicite.
+    proposal = decide_target(hw, catalog, override=args.model)
+    entry = proposal.entry
+    print(proposal.decision_line())
+    if proposal.justification:
+        print(f"Justification : {proposal.justification}")
     if proposal.warning:
         print(f"Attention : {proposal.warning}")
-    if entry is None:
-        print("Aucune cible proposée : relance avec --model <modèle>.", file=sys.stderr)
+    if proposal.blocked or entry is None:
+        print("Aucune génération automatique pour ce hardware. "
+              "Override avancé possible : --model <modèle> (--list-models).",
+              file=sys.stderr)
         return 2
-    print(f"Cible : {entry['model']} — {entry['name']} [{entry['status']}]")
     if args.prepare:
         out_dir = args.out or Path.cwd() / "PTech-kit"
         try:
-            prepare_kit(entry, hw, out_dir, dry_run=args.dry_run)
+            prepare_kit(entry, hw, out_dir, dry_run=args.dry_run, proposal=proposal)
         except Exception as exc:
             print(f"ERREUR : {exc}", file=sys.stderr)
             return 1
@@ -1008,7 +1245,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     out_dir = args.out or Path.cwd() / "PTech-EFI"
     try:
-        generate_efi(entry, hw, out_dir)
+        generate_efi(entry, hw, out_dir, proposal=proposal)
     except Exception as exc:
         print(f"ERREUR : {exc}", file=sys.stderr)
         return 1

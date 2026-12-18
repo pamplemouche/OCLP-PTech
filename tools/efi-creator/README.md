@@ -7,16 +7,19 @@ en kit prêt à finir sur Mac. Un seul fichier :
 
 ## Usage
 
-- **Double-clic** : interface graphique. Le hardware détecté et la
-  cible proposée s'affichent, tu peux changer de modèle et de dossier
-  de sortie, puis « Créer l'EFI » ou « Préparer l'installation
-  complète ».
+- **Double-clic** : interface graphique. L'app détecte le hardware
+  et **décide seule de la cible**, avec justification affichée.
+  Tu choisis juste le dossier de sortie, puis « Créer l'EFI » ou
+  « Préparer l'installation complète ». Forcer un autre modèle
+  existe, mais relégué dans « Avancé », replié par défaut.
 - **Ligne de commande** :
-  - `PTech-EFI-Creator.exe --detect` — détection seule
+  - `PTech-EFI-Creator.exe --detect` — hardware + cible décidée
+  - `PTech-EFI-Creator.exe --out D:\EFI-test` — EFI, cible automatique
   - `PTech-EFI-Creator.exe --model MacBookPro9,2 --out D:\EFI-test`
+    — avancé : override manuel de la décision automatique
   - `PTech-EFI-Creator.exe --list-models` — catalogue
   - `--dry-run` — tout sauf téléchargement et génération
-  - `PTech-EFI-Creator.exe --prepare --model MacBookPro9,2 --out D:\kit`
+  - `PTech-EFI-Creator.exe --prepare --out D:\kit`
     — kit d'installation complète (voir ci-dessous)
   - `PTech-EFI-Creator.exe --prepare --dry-run` — plan du kit :
     URLs, tailles, espace requis, sans rien télécharger
@@ -31,9 +34,33 @@ Sortie dans le dossier choisi : `esp/` (l'arbre EFI), `boot-efi.zip`,
    modèle SMBIOS, CPU, GPU, carte mère, RAM. Sous **Boot Camp**, le
    SMBIOS donne le vrai modèle Mac (`MacBookPro9,2`, etc.) : la cible
    est alors exacte.
-2. **Mapping** : le modèle détecté est cherché dans `catalog.json`.
-   Sur un PC non-Mac, la cible la plus proche par génération CPU est
-   proposée, avec avertissement — voir limites.
+2. **Décision automatique** (jamais de choix manuel par défaut) :
+   - **Vrai Mac** (SMBIOS = modèle du catalogue) : cible = ce modèle.
+   - **PC / hackintosh** : cible Mac la plus proche par génération
+     CPU + famille GPU, justification affichée, ex.
+     « CPU Ivy Bridge + HD 4000 → cible MacBookPro9,2 » :
+
+     | CPU + GPU | Cible décidée |
+     |---|---|
+     | Ivy Bridge + HD 4000 | MacBookPro9,2 (prouvée) |
+     | Ivy Bridge + NVIDIA Kepler | MacBookPro9,1 |
+     | Haswell + Iris/HD | MacBookPro11,1 |
+     | Haswell + Kepler | MacBookPro11,3 |
+     | Broadwell + Iris/HD | MacBookPro12,1 |
+     | Skylake + Iris/HD | MacBookPro13,1 |
+     | Skylake + AMD Polaris / GCN | MacBookPro13,3 / iMac17,1 |
+     | Kaby Lake + Iris/HD 630 | MacBookPro14,1 |
+     | Kaby Lake + AMD Polaris | MacBookPro14,3 |
+     | Coffee Lake + UHD 630 / Polaris | iMac19,1 |
+
+   - **Non supporté, dit clairement** : modèle T2 ou non-Metal,
+     Sandy Bridge, CPU AMD, Intel 10e génération et +, GPU
+     NVIDIA Maxwell/Pascal/RTX, Iris Xe. Aucune génération
+     automatique, boutons GUI désactivés.
+   - Hors MacBookPro9,2, la cible décidée est **générée et
+     untested** : point de départ expérimental, pas une promesse.
+   - `--model` / « Avancé » dans la GUI : override explicite,
+     secondaire, en connaissance de cause.
 3. **Génération** : téléchargement en cache local des pièces
    épinglées (OpenCore 1.0.8 RELEASE, sha256 vérifié ; source OCLP
    dortania au commit épinglé par hao ; hao au pin), puis
@@ -85,8 +112,8 @@ l'image finale sous Windows ; elle prépare tout le reste.
   **blocked**, hors périmètre actuel.
 - **PC non-Mac** : rien ne prouve qu'un PC quelconque bootera
   macOS 27. La cible proche proposée est un point de départ
-  expérimental pour les curieux, jamais une promesse. Le choix manuel
-  reste toujours possible.
+  expérimental pour les curieux, jamais une promesse. L'override
+  manuel reste possible en avancé.
 - Pour les modèles autres que MacBookPro9,2, la cible générée est
   minimale (modèle + réglages EFI). Le profil matériel complet doit
   être capturé sur le vrai Mac avant toute installation.

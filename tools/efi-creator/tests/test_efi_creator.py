@@ -82,7 +82,8 @@ class TestMapping(unittest.TestCase):
     def test_mac_inconnu(self):
         proposal = ec.propose_target(hw(smbios_model="MacBookPro99,1"), CATALOG)
         self.assertIsNone(proposal.entry)
-        self.assertEqual(proposal.kind, "aucune")
+        self.assertEqual(proposal.kind, "bloque")
+        self.assertTrue(proposal.blocked)
 
     def test_pc_proche_par_generation(self):
         proposal = ec.propose_target(
@@ -138,7 +139,7 @@ class TestGardeFous(unittest.TestCase):
             self.skipTest("sous Windows la détection est réelle")
         detected = ec.detect_hardware()
         self.assertFalse(detected.available)
-        self.assertIn("manuel", detected.reason)
+        self.assertIn("décision automatique est impossible", detected.reason)
 
 
 
@@ -239,6 +240,96 @@ class TestPrepare(unittest.TestCase):
         self.assertIn("finish-on-mac.command", texte)
         self.assertIn("kmutil", texte)
         self.assertIn("untested", texte)
+
+
+class TestDecisionAutomatique(unittest.TestCase):
+    """L'app décide seule : pas de choix manuel par défaut."""
+
+    def test_ivy_hd4000_vers_mbp92_prouvee(self):
+        proposal = ec.decide_target(hw(
+            smbios_model="MS-7758",
+            cpu="Intel(R) Core(TM) i5-3470 CPU @ 3.20GHz",
+            gpus=["Intel(R) HD Graphics 4000"]), CATALOG)
+        self.assertEqual(proposal.kind, "proche")
+        self.assertEqual(proposal.entry["model"], "MacBookPro9,2")
+        self.assertEqual(proposal.entry["status"], "proven")
+        self.assertIn("Ivy Bridge + HD 4000 → cible MacBookPro9,2",
+                      proposal.justification)
+
+    def test_haswell(self):
+        proposal = ec.decide_target(hw(
+            smbios_model="MS-7C37", cpu="Intel Core i7-4770K",
+            gpus=["Intel(R) HD Graphics 4600"]), CATALOG)
+        self.assertEqual(proposal.entry["model"], "MacBookPro11,1")
+        self.assertIn("Haswell", proposal.justification)
+        self.assertIn("untested", proposal.warning)
+
+    def test_haswell_kepler(self):
+        proposal = ec.decide_target(hw(
+            smbios_model="MS-7C37", cpu="Intel Core i7-4770K",
+            gpus=["Intel(R) HD Graphics 4600", "NVIDIA GeForce GTX 780"]),
+            CATALOG)
+        self.assertEqual(proposal.entry["model"], "MacBookPro11,3")
+
+    def test_skylake(self):
+        proposal = ec.decide_target(hw(
+            smbios_model="B150M", cpu="Intel Core i5-6500",
+            gpus=["Intel(R) HD Graphics 530"]), CATALOG)
+        self.assertEqual(proposal.entry["model"], "MacBookPro13,1")
+        self.assertIn("Skylake", proposal.justification)
+
+    def test_kaby_et_coffee(self):
+        kaby = ec.decide_target(hw(cpu="Intel Core i7-7700",
+                                   gpus=["Intel(R) HD Graphics 630"]), CATALOG)
+        self.assertEqual(kaby.entry["model"], "MacBookPro14,1")
+        coffee = ec.decide_target(hw(cpu="Intel Core i7-8700",
+                                     gpus=["Intel(R) UHD Graphics 630"]), CATALOG)
+        self.assertEqual(coffee.entry["model"], "iMac19,1")
+        self.assertEqual(coffee.entry["status"], "untested")
+
+    def test_vrai_mac_smbios(self):
+        proposal = ec.decide_target(hw(smbios_model="MacBookPro11,1",
+                                       cpu="Intel Core i5-4258U"), CATALOG)
+        self.assertEqual(proposal.kind, "exact")
+        self.assertEqual(proposal.entry["model"], "MacBookPro11,1")
+        self.assertIn("vrai Mac", proposal.justification)
+
+    def test_mac_t2_bloque(self):
+        proposal = ec.decide_target(hw(smbios_model="MacBookPro15,1"), CATALOG)
+        self.assertTrue(proposal.blocked)
+        self.assertIn("T2", proposal.warning)
+
+    def test_hardware_bloque(self):
+        for cpu, gpus, mot in [
+            ("Intel Core i5-2500", ["Intel(R) HD Graphics 3000"], "non-Metal"),
+            ("Intel Core i7-12700K", ["Intel(R) UHD Graphics 770"], "10e génération"),
+            ("AMD Ryzen 5 5600", ["AMD Radeon RX 580"], "AMD"),
+            ("Intel Core i7-6700K", ["NVIDIA GeForce GTX 1070"], "NVIDIA"),
+        ]:
+            proposal = ec.decide_target(hw(cpu=cpu, gpus=gpus), CATALOG)
+            self.assertTrue(proposal.blocked, cpu)
+            self.assertIsNone(proposal.entry, cpu)
+            self.assertIn(mot, proposal.warning, cpu)
+
+    def test_override_manuel(self):
+        proposal = ec.decide_target(
+            hw(cpu="Intel Core i7-4770K", gpus=["Intel(R) HD Graphics 4600"]),
+            CATALOG, override="MacBookPro9,2")
+        self.assertEqual(proposal.kind, "manuel")
+        self.assertEqual(proposal.entry["model"], "MacBookPro9,2")
+        self.assertIn("forcé manuellement", proposal.justification)
+
+    def test_override_introuvable(self):
+        proposal = ec.decide_target(hw(), CATALOG, override="MacBookPro99,1")
+        self.assertIsNone(proposal.entry)
+        self.assertIn("absent du catalogue", proposal.warning)
+
+    def test_gpu_family(self):
+        self.assertEqual(ec.gpu_family(["Intel(R) HD Graphics 4000"])[0],
+                         "intel-ivb")
+        self.assertEqual(ec.gpu_family(["Intel(R) UHD Graphics 630"])[0],
+                         "intel-coffee")
+        self.assertEqual(ec.gpu_family([]), (None, ""))
 
 
 if __name__ == "__main__":
