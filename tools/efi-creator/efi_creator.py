@@ -53,7 +53,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 APP_NAME = "PTech EFI Creator"
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 
 # Pièces épinglées (mêmes pins que golden/ du repo OCLP-PTech).
 OPENCORE_VERSION = "1.0.8"
@@ -225,6 +225,8 @@ def parse(text):
 '''
 
 STUB_MODULES = ("objc", "CoreFoundation", "Foundation", "py_sip_xnu")
+# curses est absent de Python Windows (erreur reelle 2026-12-18 :
+# datasets/os_data.py -> from curses.ascii import isdigit)
 
 
 def ensure_builder_stubs(base: Path | None = None,
@@ -243,6 +245,12 @@ def ensure_builder_stubs(base: Path | None = None,
         (stubs / f"{module}.py").write_text(MAGIC_STUB, encoding="utf-8")
     (stubs / "PyObjCTools" / "__init__.py").write_text(MAGIC_STUB, encoding="utf-8")
     (stubs / "PyObjCTools" / "Conversion.py").write_text(MAGIC_STUB, encoding="utf-8")
+    (stubs / "curses").mkdir(exist_ok=True)
+    (stubs / "curses" / "__init__.py").write_text(MAGIC_STUB, encoding="utf-8")
+    (stubs / "curses" / "ascii.py").write_text(
+        "def isdigit(c):\n    return str(c).isdigit()\n"
+        "def isalpha(c):\n    return str(c).isalpha()\n"
+        "def isalnum(c):\n    return str(c).isalnum()\n", encoding="utf-8")
     if force_packaging or importlib.util.find_spec("packaging") is None:
         package = stubs / "packaging"
         package.mkdir(exist_ok=True)
