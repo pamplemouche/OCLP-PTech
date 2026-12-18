@@ -115,6 +115,59 @@ TEXTS = {
     },
 }
 
+# Deux parcours au choix (demande Noam): netinst vs préinstallation.
+MODES = {
+ "netinst": {
+  "fr": {"label": "Netinst — clé 4 Go, construit sur place",
+         "desc": "Clé USB 4 Go : OpenCore + recovery Tahoe Apple. Boot sur la clé, le mini-macOS télécharge les pièces et construit Golden Gate sur place. Idéal sans macOS installé.",
+         "steps": ["Préparer la clé 4 Go (OpenCore + BaseSystem Tahoe téléchargé chez Apple)",
+                   "Booter sur la clé, ouvrir netinst.command dans le recovery",
+                   "Téléchargement reprenable des 3 pièces Apple, hash vérifiés",
+                   "Construction de l'image sur place (~80 Go, workspace ~160 Go)",
+                   "Restauration seulement après avoir tapé EFFACER <disque>",
+                   "Redémarrage : Golden Gate dans le boot picker"],
+         "action": "Préparer la clé netinst"},
+  "en": {"label": "Netinst — 4 GB key, built on site",
+         "desc": "4 GB USB key: OpenCore + Apple Tahoe recovery. Boot the key, the mini-macOS downloads the pieces and builds Golden Gate on site.",
+         "steps": ["Prepare the 4 GB key (OpenCore + Tahoe BaseSystem from Apple)",
+                   "Boot the key, open netinst.command in recovery",
+                   "Resumable download of the 3 Apple pieces, hashes verified",
+                   "Image built on site (~80 GB, ~160 GB workspace)",
+                   "Restore only after typing EFFACER <disk>",
+                   "Reboot: Golden Gate in the boot picker"],
+         "action": "Prepare netinst key"}},
+ "preinst": {
+  "fr": {"label": "Préinstallation — préparer sur ce Mac",
+         "desc": "Télécharge et prépare tout sur le macOS actuel (reprenable, cache vérifié), construit l'image, puis la restaure ensuite sur le disque cible. Idéal si ce Mac marche déjà.",
+         "steps": ["Téléchargement reprenable des 3 pièces Apple sur ce Mac",
+                   "Construction de l'image préconstruite (~80 Go)",
+                   "Génération de l'EFI OpenCore adaptée à votre Mac",
+                   "Restauration seulement après confirmation explicite du disque",
+                   "Redémarrage : Golden Gate dans le boot picker"],
+         "action": "Télécharger / Reprendre"},
+  "en": {"label": "Preinstall — prepare on this Mac",
+         "desc": "Downloads and prepares everything on the current macOS (resumable, verified cache), builds the image, then restores it to the target disk.",
+         "steps": ["Resumable download of the 3 Apple pieces on this Mac",
+                   "Prebuilt image built (~80 GB)",
+                   "OpenCore EFI generated for your Mac",
+                   "Restore only after explicit disk confirmation",
+                   "Reboot: Golden Gate in the boot picker"],
+         "action": "Download / Resume"}},
+}
+DEFAULT_MODE = "preinst"
+
+def mode_info(mode, lang="fr"):
+    mode = mode if mode in MODES else DEFAULT_MODE
+    return {"mode": mode, **MODES[mode].get(lang, MODES[mode]["fr"])}
+
+def mode_command(mode, golden_dir=GOLDEN_DIR):
+    """Commande du parcours choisi; aucune n'efface de disque."""
+    if mode == "netinst":
+        return ["python3", str(golden_dir / "netinst.py"), "make-key",
+                "--key-dest", "<clé USB>", "--efi-dir", "<EFI OpenCore>",
+                "--recovery-dir", "<BaseSystem Tahoe>"]
+    return ["bash", str(golden_dir / "reprendre.command")]
+
 
 def _load_json(path: Path) -> dict:
     try:
@@ -157,7 +210,7 @@ def decide_target(model: str | None, golden_dir: Path = GOLDEN_DIR) -> dict:
 
 
 def build_plan(model: str | None, lang: str = "fr",
-               golden_dir: Path = GOLDEN_DIR) -> dict:
+               golden_dir: Path = GOLDEN_DIR, mode: str = DEFAULT_MODE) -> dict:
     """Plan de configuration affiché à l'utilisateur (aucune action)."""
     texts = TEXTS.get(lang, TEXTS["fr"])
     decision = decide_target(model, golden_dir)
@@ -166,7 +219,13 @@ def build_plan(model: str | None, lang: str = "fr",
         "title": texts["title"],
         "headline": texts["headline"],
         "body": texts["body"],
-        "steps": list(texts["steps"]),
+        "steps": list(mode_info(mode, lang)["steps"]),
+        "mode": mode_info(mode, lang)["mode"],
+        "mode_label": mode_info(mode, lang)["label"],
+        "mode_desc": mode_info(mode, lang)["desc"],
+        "mode_action": mode_info(mode, lang)["action"],
+        "mode_command": mode_command(mode, golden_dir),
+        "modes": [mode_info(m, lang) for m in MODES],
         "warnings": list(texts["warnings"]),
         "decision": decision,
         "status_text": status_text,
@@ -570,10 +629,26 @@ class GoldenGateFrame:
         model_label.Wrap(420)
         y += model_label.GetSize()[1] + 10
 
-        for i, step in enumerate(self.texts["steps"], 1):
+        self.mode = DEFAULT_MODE
+        self.mode_radio = wx.RadioBox(
+            self.frame, label="Parcours Golden Gate",
+            choices=[mode_info(m, self.lang)["label"] for m in MODES],
+            pos=(20, y), size=(420, -1), majorDimension=1,
+            style=wx.RA_SPECIFY_COLS)
+        self.mode_radio.SetSelection(list(MODES).index(self.mode))
+        self.mode_radio.Bind(wx.EVT_RADIOBOX, self.on_mode)
+        y += self.mode_radio.GetSize()[1] + 4
+        self.mode_desc = wx.StaticText(
+            self.frame, label=mode_info(self.mode, self.lang)["desc"],
+            pos=(20, y), size=(420, -1))
+        self.mode_desc.Wrap(420)
+        y += self.mode_desc.GetSize()[1] + 8
+        self.step_labels = []
+        for i, step in enumerate(mode_info(self.mode, self.lang)["steps"], 1):
             line = wx.StaticText(self.frame, label=f"{i}. {step}",
                                  pos=(30, y), size=(410, -1))
             line.Wrap(410)
+            self.step_labels.append(line)
             y += line.GetSize()[1] + 3
         y += 7
         for warning in self.texts["warnings"]:
@@ -621,7 +696,7 @@ class GoldenGateFrame:
         y += 118
 
         self.download_btn = wx.Button(
-            self.frame, label=self.texts["download"],
+            self.frame, label=mode_info(self.mode, self.lang)["action"],
             pos=(20, y), size=(205, 30))
         self.download_btn.Bind(wx.EVT_BUTTON, self.on_download)
         self.download_btn.Enable(bool(decision["known"]))
@@ -657,7 +732,29 @@ class GoldenGateFrame:
                 f"{format_bytes(speed)}/s · reste {format_eta(eta)}")
         wx.CallAfter(update)
 
+    def on_mode(self, _event):
+        self.mode = list(MODES)[self.mode_radio.GetSelection()]
+        info = mode_info(self.mode, self.lang)
+        self.mode_desc.SetLabel(info["desc"]); self.mode_desc.Wrap(420)
+        for i, line in enumerate(self.step_labels):
+            line.SetLabel(f"{i+1}. {info['steps'][i]}" if i < len(info["steps"]) else "")
+            line.Wrap(410)
+        self.download_btn.SetLabel(info["action"])
+        self._log(f"Parcours: {info['label']} — aucun effacement sans confirmation.")
+
     def on_download(self, _event):
+        if getattr(self, "mode", DEFAULT_MODE) == "netinst":
+            # Branchement netinst.py make-key: explique, n'efface rien,
+            # la clé/disque sont choisis explicitement par l'utilisateur.
+            cmd = " ".join(mode_command("netinst"))
+            self._log("Netinst: préparez une clé 4 Go, puis : " + cmd)
+            self._log("Ensuite bootez la clé et lancez golden/netinst.command "
+                      "dans le recovery Tahoe. Restauration seulement "
+                      "après EFFACER <disque> tapé exactement.")
+            wx.MessageBox(mode_info("netinst", self.lang)["desc"] +
+                          "\n\n" + cmd, self.texts["title"],
+                          wx.OK | wx.ICON_INFORMATION, self.frame)
+            return
         if self._thread and self._thread.is_alive():
             return
         self.constants.golden_gate_experimental = True
@@ -700,5 +797,5 @@ class GoldenGateFrame:
             self.plan["decision"]["model"], self.plan["decision"]["target"])
         wx.MessageBox(
             self.texts["headline"] + "\n\n" + "\n".join(
-                f"{i}. {s}" for i, s in enumerate(self.texts["steps"], 1)),
+                f"{i}. {s}" for i, s in enumerate(mode_info(getattr(self,"mode",DEFAULT_MODE), self.lang)["steps"], 1)),
             self.texts["title"], wx.OK | wx.ICON_INFORMATION, self.frame)

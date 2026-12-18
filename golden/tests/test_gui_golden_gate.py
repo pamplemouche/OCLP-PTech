@@ -142,3 +142,29 @@ class PreflightResumeTests(unittest.TestCase):
         self.assertEqual(results["kdk"], "manual")
         self.assertEqual(results["opencore"], "manual")
         self.assertTrue(any("IPSW partiel" in m for m in seen))
+
+
+class ModeChoiceTests(unittest.TestCase):
+    def test_netinst_vs_preinst_plans(self):
+        net = gg.build_plan("MacBookPro9,2", mode="netinst")
+        pre = gg.build_plan("MacBookPro9,2", mode="preinst")
+        self.assertEqual(net["mode"], "netinst")
+        self.assertIn("4 Go", net["mode_label"])
+        self.assertTrue(any("recovery" in s for s in net["steps"]))
+        self.assertTrue(any("EFFACER" in s for s in net["steps"]))
+        self.assertIn("netinst.py", " ".join(net["mode_command"]))
+        self.assertIn("make-key", net["mode_command"])
+        self.assertEqual(pre["mode"], "preinst")
+        self.assertTrue(any("ce Mac" in s for s in pre["steps"]))
+        self.assertIn("reprendre.command", " ".join(pre["mode_command"]))
+        self.assertNotEqual(net["steps"], pre["steps"])
+        for plan in (net, pre):
+            self.assertTrue(plan["requires_explicit_disk_confirmation"])
+            self.assertEqual([m["mode"] for m in plan["modes"]],
+                             ["netinst", "preinst"])
+
+    def test_unknown_mode_falls_back_preinst(self):
+        self.assertEqual(gg.build_plan(None, mode="nimporte")["mode"],
+                         "preinst")
+        self.assertEqual(gg.mode_info("netinst")["action"],
+                         "Préparer la clé netinst")
