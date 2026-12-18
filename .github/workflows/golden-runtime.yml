@@ -16,7 +16,7 @@ name: Golden Gate — compilation hao-runtime
 #   bootstrap) : `make` produit build/libhaocore.a, build/libhao.dylib,
 #   build/hao, build/hao-stub, build/front/stub.o,
 #   build/libhao_codeid.a, build/libhao_swift_compat.dylib ;
-#   `make unit CC="clang -DLC_LAZY_LOAD_DYLIB_INFO=0x3a"` = tests unitaires ; artefacts x86_64 (minos 27.0),
+#   `brew install coreutils && export PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH" && make unit CC="clang -DLC_LAZY_LOAD_DYLIB_INFO=0x3a"` = tests unitaires ; artefacts x86_64 (minos 27.0),
 #   donc exécution des tests via Rosetta sur runner arm64.
 #
 # Interface golden/ supposée : golden/bootstrap.py clone hao-runtime
@@ -72,7 +72,7 @@ jobs:
       - name: Tests unitaires hao-runtime
         run: |
           cd golden/vendor/hao-runtime
-          make unit CC="clang -DLC_LAZY_LOAD_DYLIB_INFO=0x3a"
+          brew install coreutils && export PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH" && make unit CC="clang -DLC_LAZY_LOAD_DYLIB_INFO=0x3a"
 
       - name: Manifest sha256 du payload compilé
         run: |
