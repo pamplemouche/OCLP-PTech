@@ -1,0 +1,60 @@
+name: Golden Gate — PTech EFI Creator (Linux)
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "tools/efi-creator/**"
+      - ".github/workflows/efi-creator-linux.yml"
+permissions:
+  contents: read
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Python système + Tkinter
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk python3-venv
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip pyinstaller packaging
+          .venv/bin/python -c "import tkinter; print('tkinter OK')"
+      - name: Tests unitaires
+        run: .venv/bin/python -m unittest discover -s tools/efi-creator/tests -v
+      - name: Construire le binaire Linux + AppImage
+        run: |
+          curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          PATH="/tmp:$PATH" .venv/bin/python tools/efi-creator/build_linux.py --appimage
+          ls -lh tools/efi-creator/dist/
+      - name: Smoke tests du binaire
+        run: |
+          bin=tools/efi-creator/dist/PTech-EFI-Creator
+          "$bin" --help
+          "$bin" --list-models
+          set +e
+          "$bin" --detect --dry-run --macos 15.7
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ] && [ "$code" -ne 2 ]; then echo "--detect a échoué (exit $code)"; exit 1; fi
+          "$bin" --model MacBookPro9,2 --dry-run
+          "$bin" --prepare --dry-run --model MacBookPro9,2 --out "$RUNNER_TEMP/PTech-kit"
+          "$bin" --model MacBookPro9,2 --verbose --out "$RUNNER_TEMP/PTech-efi"
+          test -f "$RUNNER_TEMP/PTech-efi/esp/EFI/OC/config.plist"
+          test -f "$RUNNER_TEMP/PTech-efi/esp/EFI/BOOT/BOOTx64.efi"
+      - name: Hash des artefacts
+        run: |
+          cd tools/efi-creator/dist
+          sha256sum PTech-EFI-Creator PTech-EFI-Creator-x86_64.AppImage | tee PTech-EFI-Creator-linux.sha256
+      - name: Publier le binaire et l'AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: PTech-EFI-Creator-Linux
+          path: |
+            tools/efi-creator/dist/PTech-EFI-Creator
+            tools/efi-creator/dist/PTech-EFI-Creator-x86_64.AppImage
+            tools/efi-creator/dist/PTech-EFI-Creator-linux.sha256
+          if-no-files-found: error
+          retention-days: 30
