@@ -22,6 +22,12 @@ Usage :
   PTech-EFI-Creator.exe --detect        détection hardware seule
   PTech-EFI-Creator.exe --model MacBookPro9,2 --out D:\\EFI-test
   PTech-EFI-Creator.exe --dry-run       tout sauf génération
+  PTech-EFI-Creator.exe --prepare --model MacBookPro9,2 --out D:/kit
+                                        kit d'installation complète :
+                                        3 pièces Apple vérifiées + EFI
+                                        + finish-on-mac.command
+  PTech-EFI-Creator.exe --prepare --dry-run
+                                        plan du kit, sans téléchargement
 """
 from __future__ import annotations
 
@@ -41,7 +47,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 APP_NAME = "PTech EFI Creator"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 # Pièces épinglées (mêmes pins que golden/ du repo OCLP-PTech).
 OPENCORE_VERSION = "1.0.8"
@@ -418,6 +424,428 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print) -> dict:
     return result
 
 
+# ------------------------------------------------------- préparation kit
+
+# Les 3 pièces Apple de l'installation complète (golden/inputs.json).
+# Windows les télécharge et les vérifie ; la construction de l'image
+# APFS finale exige macOS (kmutil, imagerie APFS, cryptex) et se
+# finit sur le Mac via finish-on-mac.command. Jamais l'inverse.
+KIT_PIECES = [
+    {
+        "id": "ipsw_27_0",
+        "file": "UniversalMac_27.2.1_26B131_Restore.ipsw",
+        "role": "System/Data Golden Gate 27.2.1 + kernel x86_64 + cryptex Rosetta",
+        "url": "https://updates.cdn-apple.com/2026FallFCS/"
+               "c202a724-db7e-4d56-917b-110aa0226507/"
+               "UniversalMac_27.2.1_26B131_Restore.ipsw",
+        "sha256": "233e85a09887579d47d0b195e7db72be7f204261059c6946f719acf6b300814f",
+        "size": 25595954706,
+    },
+    {
+        "id": "installer",
+        "file": "InstallAssistant.pkg",
+        "role": "Installeur Tahoe donneur 26.7.3 (25G342) : kexts/boot Intel, WindowServer, Finder",
+        "url": "https://swcdn.apple.com/content/downloads/02/21/"
+               "142-54128-A_OWMUBNYT6S/xlorkwl2msc8dgn34ayr8dk2jm8xka68z3/"
+               "InstallAssistant.pkg",
+        "sha256": "3d9551b7a18c1fa2f86e7002a132ec3db34d7915fa842cb1e890480b51be4ef3",
+        "size": 18388869343,
+    },
+    {
+        "id": "kdk",
+        "file": "Kernel_Debug_Kit_26.7.3_build_25G342.dmg",
+        "role": "KDK Tahoe 25G342 : relink des kexts Intel autour du kernel 27 (kmutil, sur Mac)",
+        "url": "https://github.com/dortania/KdkSupportPkg/releases/download/"
+               "25G342/Kernel_Debug_Kit_26.7.3_build_25G342.dmg",
+        "sha256": "219f27c7e039b6ab3426496e0d5852d55a31d00b3d3984d855cba04377c5dba0",
+        "size": 1181028172,
+    },
+]
+KIT_MIN_FREE = 200 * 1024 ** 3  # kit + image 80 Gio + workspace, marge comprise
+
+
+def human_size(size: int | None) -> str:
+    if not size:
+        return "taille inconnue"
+    value = float(size)
+    for unit in ("o", "Kio", "Mio", "Gio", "Tio"):
+        if value < 1024 or unit == "Tio":
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} Tio"
+
+
+def download_resumable(url: str, dest: Path, sha256: str, size: int | None,
+                       log=print) -> Path:
+    """Télécharge avec reprise (.part + Range), progression, sha256
+    obligatoire : mismatch = rejet, jamais d'usage d'une pièce fausse."""
+    if dest.is_file() and sha256_file(dest) == sha256:
+        log(f"Déjà présent et vérifié : {dest.name}")
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_suffix(dest.suffix + ".part")
+    offset = part.stat().st_size if part.is_file() else 0
+    if size and offset > size:
+        part.unlink()
+        offset = 0
+    request = urllib.request.Request(url)
+    if offset:
+        request.add_header("Range", f"bytes={offset}-")
+        log(f"Reprise de {dest.name} à {human_size(offset)}")
+    else:
+        log(f"Téléchargement : {dest.name} ({human_size(size)})")
+    with urllib.request.urlopen(request) as response:
+        append = offset > 0 and getattr(response, "status", 200) == 206
+        if offset and not append:
+            log("Serveur sans reprise : repart de zéro")
+            offset = 0
+        done = offset
+        next_report = done + 256 * 1024 ** 2
+        with part.open("ab" if append else "wb") as handle:
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                handle.write(chunk)
+                done += len(chunk)
+                if done >= next_report:
+                    pct = f" ({done * 100 // size} %)" if size else ""
+                    log(f"  {dest.name} : {human_size(done)}{pct}")
+                    next_report = done + 256 * 1024 ** 2
+    actual = sha256_file(part)
+    if actual != sha256:
+        part.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"sha256 incorrect pour {dest.name} (obtenu {actual}), pièce rejetée")
+    part.replace(dest)
+    log(f"Vérifié sha256 : {dest.name}")
+    return dest
+
+
+def _link_or_copy(src: Path, dest: Path) -> None:
+    if dest.exists():
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dest)
+    except OSError:
+        shutil.copyfile(src, dest)
+
+
+def fetch_piece(piece: dict, pieces_dir: Path, log=print) -> Path:
+    """Cache partagé avec l'EFI : une pièce vérifiée dans le cache est
+    réutilisée (lien dur si possible), et inversement."""
+    dest = pieces_dir / piece["file"]
+    cached = cache_dir() / "pieces" / piece["file"]
+    if not dest.is_file() and cached.is_file() \
+            and sha256_file(cached) == piece["sha256"]:
+        log(f"Cache partagé : {piece['file']}")
+        _link_or_copy(cached, dest)
+        return dest
+    download_resumable(piece["url"], dest, piece["sha256"], piece["size"], log)
+    if not cached.is_file():
+        try:
+            _link_or_copy(dest, cached)
+        except OSError:
+            pass  # le cache est un confort, pas un prérequis
+    return dest
+
+
+def ipsw_inventory(ipsw: Path, info_dir: Path) -> dict:
+    """IPSW = zip : liste les composants et extrait les manifests
+    (petits), sans décompresser les ~25 Go. Le reste est pour le Mac."""
+    import plistlib
+    info_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(ipsw) as archive:
+        names = archive.namelist()
+        result = {"members": len(names), "manifests": [], "components": []}
+        for name in names:
+            base = Path(name).name
+            if base in ("BuildManifest.plist", "Restore.plist"):
+                data = archive.read(name)
+                (info_dir / base).write_bytes(data)
+                result["manifests"].append(base)
+                if base == "BuildManifest.plist":
+                    try:
+                        manifest = plistlib.loads(data)
+                        result["product_version"] = manifest.get("ProductVersion")
+                        result["product_build"] = manifest.get("ProductBuildVersion")
+                        identities = manifest.get("BuildIdentities") or []
+                        result["build_identities"] = len(identities)
+                        components = set()
+                        for identity in identities:
+                            components.update((identity.get("Manifest") or {}).keys())
+                        result["components"] = sorted(components)
+                    except Exception as exc:  # manifest illisible : consigné
+                        result["manifest_error"] = str(exc)
+        result["dmg_members"] = [n for n in names if n.lower().endswith((".dmg", ".dmg.aea"))]
+    (info_dir / "ipsw-inventory.json").write_text(
+        json.dumps(result, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    return result
+
+
+def parse_xar_toc(header_and_toc: bytes) -> list[str]:
+    """Table des matières d'un .pkg xar (en-tête + TOC zlib XML),
+    en stdlib. Retourne les noms de fichiers de premier niveau."""
+    import struct
+    import xml.etree.ElementTree as element_tree
+    import zlib
+    if len(header_and_toc) < 28 or header_and_toc[:4] != b"xar!":
+        raise ValueError("pas un fichier xar (magic absent)")
+    header_size, _version, toc_compressed, _toc_plain, _cksum = struct.unpack(
+        ">HHQQI", header_and_toc[4:28])
+    toc = zlib.decompress(header_and_toc[header_size:header_size + toc_compressed])
+    root = element_tree.fromstring(toc)
+    names = []
+    for file_el in root.iter("file"):
+        name_el = file_el.find("name")
+        if name_el is not None and name_el.text:
+            names.append(name_el.text)
+    return names
+
+
+def pkg_inventory(pkg: Path, info_dir: Path) -> dict:
+    """InstallAssistant.pkg = xar : liste le contenu depuis la TOC,
+    sans extraire les ~18 Go. L'extraction utile se fait sur le Mac."""
+    info_dir.mkdir(parents=True, exist_ok=True)
+    with pkg.open("rb") as handle:
+        head = handle.read(28)
+        import struct
+        if len(head) < 28 or head[:4] != b"xar!":
+            raise ValueError("InstallAssistant.pkg : en-tête xar introuvable")
+        header_size, _v, toc_compressed, _p, _c = struct.unpack(">HHQQI", head[4:28])
+        handle.seek(0)
+        blob = handle.read(header_size + toc_compressed)
+    names = parse_xar_toc(blob)
+    result = {"format": "xar", "entries": names}
+    (info_dir / "pkg-inventory.json").write_text(
+        json.dumps(result, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    return result
+
+
+def finish_script(entry: dict) -> str:
+    """Script de finition Mac : vérifie, construit, guide la
+    restauration. Aucun effacement sans confirmation tapée."""
+    checks = "\n".join(
+        f'check "{p["file"]}" "{p["sha256"]}"' for p in KIT_PIECES)
+    return f"""#!/bin/bash
+# PTech — finition sur Mac de l'installation Golden Gate préparée sous Windows.
+# Windows a téléchargé et vérifié les pièces + généré l'EFI.
+# Ici : construction de l'image hao (kmutil/APFS, macOS requis),
+# puis restauration guidée. Aucun disque n'est effacé sans que tu
+# tapes explicitement son identifiant et le mot EFFACER.
+set -euo pipefail
+cd "$(dirname "$0")"
+KIT="$(pwd)"
+MODEL="{entry['model']}"
+
+check() {{
+  local file="pieces/$1" expected="$2"
+  [ -f "$file" ] || {{ echo "PIÈCE MANQUANTE : $file"; exit 1; }}
+  local actual
+  actual="$(shasum -a 256 "$file" | cut -d' ' -f1)"
+  [ "$actual" = "$expected" ] || {{ echo "SHA256 INCORRECT : $file"; exit 1; }}
+  echo "OK sha256 : $1"
+}}
+{checks}
+
+command -v python3.14 >/dev/null || {{
+  echo "python3.14 requis (brew install python@3.14)"; exit 1; }}
+command -v git >/dev/null || {{ echo "git requis (xcode-select --install)"; exit 1; }}
+
+if [ ! -d hao/.git ]; then
+  git clone https://github.com/lythka/hao.git hao
+fi
+git -C hao fetch --quiet origin {HAO_PIN} || true
+git -C hao checkout --quiet {HAO_PIN}
+echo "hao épinglé : {HAO_PIN}"
+
+echo
+echo "Plan de construction pour $MODEL :"
+(cd hao && python3.14 -I release/patches.py plan \\
+  release/profiles/golden-gate-26B131.json \\
+  "$KIT/target.json" 26B131/25G342 \\
+  --locks release/inputs/golden/26B131:release/inputs/25G342:release/inputs/common)
+
+echo
+echo "Construction de l'image (long, ~80 Gio, workspace ~160 Gio)…"
+echo "Les pièces préparées sont dans $KIT/pieces — place-les selon"
+echo "les rows release/inputs/ de hao si le builder les réclame."
+(cd hao && python3.14 -I tools/hao/hao build-image "$KIT/image" --model "$MODEL")
+
+echo
+echo "Image construite : $KIT/image"
+echo "Disques présents :"
+diskutil list
+echo
+echo "Restauration : choisis la partition cible (250 Go dédiée au test,"
+echo "jamais le disque système qui marche). Tape son identifiant"
+echo "(ex. disk4s2), ou Entrée pour t'arrêter ici sans rien effacer."
+read -r TARGET_DISK
+[ -n "$TARGET_DISK" ] || {{ echo "Arrêt avant restauration, rien effacé."; exit 0; }}
+diskutil info "$TARGET_DISK" || {{ echo "Identifiant inconnu : $TARGET_DISK"; exit 1; }}
+echo "Tu vas restaurer Golden Gate sur $TARGET_DISK. Son contenu sera effacé."
+echo "Tape exactement : EFFACER $TARGET_DISK"
+read -r CONFIRM
+[ "$CONFIRM" = "EFFACER $TARGET_DISK" ] || {{ echo "Confirmation absente, rien effacé."; exit 1; }}
+echo "Confirmation reçue. Restaure l'image avec l'outil hao/asr sur"
+echo "$TARGET_DISK, pose l'EFI de $KIT/efi/esp sur la partition EFI du"
+echo "disque externe, puis redémarre en choisissant ce disque dans le"
+echo "picker OpenCore (touche Option au démarrage)."
+"""
+
+
+def lisez_moi(entry: dict) -> str:
+    return f"""PTech — kit d'installation Golden Gate pour {entry['model']} [{entry['status']}]
+
+Ce que Windows a préparé (90 % du travail) :
+- pieces/ : les 3 pièces Apple téléchargées et vérifiées sha256
+  (IPSW 27.2.1, InstallAssistant Tahoe, KDK Tahoe)
+- efi/ : l'EFI OpenCore {OPENCORE_VERSION} adaptée au modèle
+- target.json, hardware.txt, kit-manifest.json
+- ipsw-info/ et pkg-info/ : inventaires des contenus
+
+Ce qui reste sur le Mac, et pourquoi :
+La construction de l'image finale exige des outils macOS
+(kmutil pour relinker les kexts, imagerie APFS, cryptex signés).
+Windows ne peut pas la faire, et ce kit ne prétend pas le contraire.
+
+Sur le Mac :
+1. Copie ce dossier entier sur le Mac (disque externe, réseau…).
+2. Ouvre un Terminal et lance :  bash finish-on-mac.command
+3. Le script revérifie les hash, clone hao au pin exact, construit
+   l'image, puis te guide pour la restauration.
+4. Aucun disque n'est effacé sans que tu tapes son identifiant
+   et le mot EFFACER. Vérifie avec diskutil list avant de confirmer.
+
+Rappels honnêtes :
+- Seule cible prouvée : MacBookPro9,2. Statut de celle-ci : {entry['status']}.
+- Pas de mise à jour macOS normale ensuite : chaque build 27.x
+  demandera une nouvelle image préparée.
+- Garde un système qui marche à côté (disque externe de test).
+"""
+
+
+def prepare_plan(entry: dict, out_dir: Path) -> dict:
+    total = sum(p["size"] or 0 for p in KIT_PIECES)
+    probe = out_dir
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    free = shutil.disk_usage(probe).free
+    return {
+        "model": entry["model"],
+        "status": entry["status"],
+        "out_dir": str(out_dir),
+        "pieces": [
+            {"id": p["id"], "file": p["file"], "role": p["role"],
+             "url": p["url"], "size": p["size"], "sha256": p["sha256"]}
+            for p in KIT_PIECES
+        ],
+        "download_total": total,
+        "free_space": free,
+        "min_free_recommended": KIT_MIN_FREE,
+        "space_warning": free < KIT_MIN_FREE,
+        "mac_steps": [
+            "revérifier les sha256 des pièces",
+            f"cloner hao au pin {HAO_PIN}",
+            "construire l'image hao (kmutil/APFS, macOS requis)",
+            "restaurer sur la partition cible après confirmation tapée",
+            "poser l'EFI et booter via le picker OpenCore",
+        ],
+    }
+
+
+def print_plan(plan: dict, log=print) -> None:
+    log(f"Kit d'installation complète pour {plan['model']} [{plan['status']}]")
+    log(f"Dossier de sortie : {plan['out_dir']}")
+    for piece in plan["pieces"]:
+        log(f"  {piece['file']} ({human_size(piece['size'])})")
+        log(f"    {piece['role']}")
+        log(f"    {piece['url']}")
+        log(f"    sha256 {piece['sha256']}")
+    log(f"Téléchargement total : {human_size(plan['download_total'])}")
+    log(f"Espace libre du dossier : {human_size(plan['free_space'])}")
+    if plan["space_warning"]:
+        log(f"AVERTISSEMENT : moins de {human_size(KIT_MIN_FREE)} libres. "
+            "Le kit complet + l'image (80 Gio) + le workspace de "
+            "construction (~160 Gio) risquent de ne pas tenir.")
+    log("Ensuite, sur le Mac (finish-on-mac.command) :")
+    for step in plan["mac_steps"]:
+        log(f"  - {step}")
+
+
+def prepare_kit(entry: dict, hw: Hardware, out_dir: Path,
+                dry_run: bool = False, log=print) -> dict:
+    """Windows prépare tout ce qui est possible sans macOS et produit
+    un kit prêt à finir en un clic sur Mac. Ne construit jamais
+    l'image APFS finale : c'est le travail du Mac."""
+    out_dir = out_dir.resolve()
+    plan = prepare_plan(entry, out_dir)
+    print_plan(plan, log)
+    if dry_run:
+        log("(dry-run : aucun téléchargement, aucune génération)")
+        return {"dry_run": True, "plan": plan}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pieces_dir = out_dir / "pieces"
+    pieces_dir.mkdir(exist_ok=True)
+    fetched = []
+    for piece in KIT_PIECES:
+        path = fetch_piece(piece, pieces_dir, log)
+        fetched.append({**piece, "path": str(path),
+                        "verified": sha256_file(path) == piece["sha256"]})
+    # Extraction faisable sous Windows : inventaires, pas les 45 Go.
+    ipsw_info = ipsw_inventory(pieces_dir / KIT_PIECES[0]["file"],
+                               out_dir / "ipsw-info")
+    log(f"IPSW : {ipsw_info['members']} membres, "
+        f"build {ipsw_info.get('product_build')}, "
+        f"{len(ipsw_info['components'])} composants au manifest")
+    pkg_info = pkg_inventory(pieces_dir / KIT_PIECES[1]["file"],
+                             out_dir / "pkg-info")
+    log(f"InstallAssistant.pkg (xar) : {len(pkg_info['entries'])} entrées listées")
+    log("KDK : hash vérifié seulement, ouverture du dmg sur le Mac.")
+    # EFI du modèle, target et hardware à la racine du kit.
+    efi = generate_efi(entry, hw, out_dir / "efi", log=log)
+    shutil.copyfile(out_dir / "efi" / "target.json", out_dir / "target.json")
+    shutil.copyfile(out_dir / "efi" / "hardware.txt", out_dir / "hardware.txt")
+    script = out_dir / "finish-on-mac.command"
+    script.write_text(finish_script(entry), encoding="utf-8", newline="\n")
+    script.chmod(0o755)
+    (out_dir / "LISEZ-MOI.txt").write_text(lisez_moi(entry), encoding="utf-8")
+    manifest = {
+        "format": 1,
+        "app": f"{APP_NAME} {VERSION}",
+        "model": entry["model"],
+        "status": entry["status"],
+        "pieces": [
+            {"id": p["id"], "file": f"pieces/{p['file']}", "size": p["size"],
+             "sha256": p["sha256"], "verified": p["verified"], "role": p["role"]}
+            for p in fetched
+        ],
+        "ipsw_inventory": {k: ipsw_info.get(k) for k in
+                           ("members", "product_version", "product_build",
+                            "build_identities", "components")},
+        "pkg_entries": pkg_info["entries"],
+        "efi": {"dir": "efi/esp", "zip": "efi/boot-efi.zip",
+                "zip_sha256": efi["zip_sha256"]},
+        "pins": {"hao": HAO_PIN, "opencore": OPENCORE_VERSION,
+                 "oclp_revision": OCLP_REVISION},
+        "mac_steps": plan["mac_steps"],
+        "windows_done": [
+            "téléchargement et vérification sha256 des 3 pièces",
+            "inventaires IPSW (zip) et InstallAssistant.pkg (xar)",
+            "EFI OpenCore générée pour le modèle",
+            "script de finition Mac avec garde-fous disque",
+        ],
+        "mac_only": "construction de l'image APFS (kmutil, cryptex) : "
+                    "impossible sous Windows, finish-on-mac.command s'en charge",
+    }
+    (out_dir / "kit-manifest.json").write_text(
+        json.dumps(manifest, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    log(f"Kit prêt : {out_dir}")
+    log("Copie ce dossier sur le Mac et lance finish-on-mac.command.")
+    return manifest
+
+
 # ---------------------------------------------------------------------- GUI
 
 def run_gui(catalog: dict) -> int:
@@ -480,8 +908,31 @@ def run_gui(catalog: dict) -> int:
             log(f"ERREUR : {exc}")
             messagebox.showerror(APP_NAME, str(exc))
 
-    tk.Button(root, text="Créer l'EFI", command=on_generate,
-              font=("Segoe UI", 12, "bold")).pack(pady=10)
+    def on_prepare() -> None:
+        entry = catalog["models"][combo.current()]
+        if entry["status"] == "blocked" and not messagebox.askyesno(
+                APP_NAME,
+                f"{entry['model']} est hors périmètre ({entry.get('note', 'bloqué')}).\n"
+                "Préparer quand même, en connaissance de cause ?"):
+            return
+        try:
+            prepare_kit(entry, hw, Path(out_var.get()), log=log)
+            messagebox.showinfo(
+                APP_NAME,
+                "Kit d'installation préparé : pièces vérifiées + EFI.\n"
+                "Copie le dossier sur le Mac et lance finish-on-mac.command "
+                "pour construire l'image (macOS requis pour cette étape).")
+        except Exception as exc:
+            log(f"ERREUR : {exc}")
+            messagebox.showerror(APP_NAME, str(exc))
+
+    buttons = tk.Frame(root)
+    buttons.pack(pady=10)
+    tk.Button(buttons, text="Créer l'EFI", command=on_generate,
+              font=("Segoe UI", 12, "bold")).pack(side="left", padx=6)
+    tk.Button(buttons, text="Préparer l'installation complète",
+              command=on_prepare,
+              font=("Segoe UI", 12, "bold")).pack(side="left", padx=6)
     root.mainloop()
     return 0
 
@@ -507,6 +958,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, help="dossier de sortie de l'EFI")
     parser.add_argument("--dry-run", action="store_true",
                         help="tout sauf téléchargement et génération")
+    parser.add_argument("--prepare", action="store_true",
+                        help="prépare le kit d'installation complète (3 pièces "
+                             "Apple vérifiées + EFI + script de finition Mac)")
     parser.add_argument("--list-models", action="store_true",
                         help="liste les modèles du catalogue")
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
@@ -518,7 +972,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{entry['model']:<16} {entry['status']:<9} {entry['name']}")
         return 0
 
-    if not (args.detect or args.model or args.dry_run):
+    if not (args.detect or args.model or args.dry_run or args.prepare):
         return run_gui(catalog)
 
     hw = detect_hardware()
@@ -541,6 +995,14 @@ def main(argv: list[str] | None = None) -> int:
         print("Aucune cible proposée : relance avec --model <modèle>.", file=sys.stderr)
         return 2
     print(f"Cible : {entry['model']} — {entry['name']} [{entry['status']}]")
+    if args.prepare:
+        out_dir = args.out or Path.cwd() / "PTech-kit"
+        try:
+            prepare_kit(entry, hw, out_dir, dry_run=args.dry_run)
+        except Exception as exc:
+            print(f"ERREUR : {exc}", file=sys.stderr)
+            return 1
+        return 0
     if args.detect or args.dry_run:
         print("(dry-run : aucune génération)" if args.dry_run else "(détection seule)")
         return 0

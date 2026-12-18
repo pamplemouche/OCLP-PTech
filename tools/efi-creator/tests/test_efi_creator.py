@@ -141,5 +141,105 @@ class TestGardeFous(unittest.TestCase):
         self.assertIn("manuel", detected.reason)
 
 
+
+class TestPrepare(unittest.TestCase):
+    def test_pieces_completes(self):
+        self.assertEqual(len(ec.KIT_PIECES), 3)
+        for piece in ec.KIT_PIECES:
+            self.assertTrue(piece["url"].startswith("https://"))
+            self.assertRegex(piece["sha256"], r"^[0-9a-f]{64}$")
+            self.assertGreater(piece["size"], 0)
+
+    def test_dry_run_sans_telechargement(self):
+        entry = ec.find_model(CATALOG, "MacBookPro9,2")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "kit"
+            result = ec.prepare_kit(entry, hw(), out, dry_run=True,
+                                    log=lambda *_: None)
+            self.assertTrue(result["dry_run"])
+            self.assertFalse(out.exists(), "dry-run ne crée rien")
+            self.assertEqual(result["plan"]["download_total"],
+                             sum(p["size"] for p in ec.KIT_PIECES))
+
+    def test_avertissement_espace(self):
+        entry = ec.find_model(CATALOG, "MacBookPro9,2")
+        plan = ec.prepare_plan(entry, Path(tempfile.gettempdir()))
+        self.assertEqual(plan["space_warning"],
+                         plan["free_space"] < ec.KIT_MIN_FREE)
+        self.assertEqual(ec.KIT_MIN_FREE, 200 * 1024 ** 3)
+
+    def test_hash_mismatch_rejete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "piece.bin"
+            src = Path(tmp) / "src.bin"
+            src.write_bytes(b"contenu de test")
+            with self.assertRaises(RuntimeError):
+                ec.download_resumable(src.as_uri(), dest, "0" * 64,
+                                      src.stat().st_size, log=lambda *_: None)
+            self.assertFalse(dest.exists())
+
+    def test_hash_ok(self):
+        import hashlib as _h
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.bin"
+            src.write_bytes(b"x" * 100000)
+            digest = _h.sha256(src.read_bytes()).hexdigest()
+            dest = Path(tmp) / "piece.bin"
+            got = ec.download_resumable(src.as_uri(), dest, digest,
+                                        src.stat().st_size, log=lambda *_: None)
+            self.assertEqual(got.read_bytes(), src.read_bytes())
+
+    def test_ipsw_inventory(self):
+        import plistlib
+        import zipfile as _z
+        with tempfile.TemporaryDirectory() as tmp:
+            ipsw = Path(tmp) / "test.ipsw"
+            manifest = plistlib.dumps({
+                "ProductVersion": "27.2.1", "ProductBuildVersion": "26B131",
+                "BuildIdentities": [{"Manifest": {"KernelCache": {},
+                                                   "Cryptex1,RosettaOS": {}}}],
+            })
+            with _z.ZipFile(ipsw, "w") as archive:
+                archive.writestr("BuildManifest.plist", manifest)
+                archive.writestr("filesystem.dmg.aea", b"x")
+            info = ec.ipsw_inventory(ipsw, Path(tmp) / "info")
+            self.assertEqual(info["product_build"], "26B131")
+            self.assertIn("Cryptex1,RosettaOS", info["components"])
+
+    def test_xar_toc(self):
+        import struct
+        import zlib
+        toc = (b'<?xml version="1.0"?><xar><toc>'
+               b'<file id="1"><name>Payload</name></file>'
+               b'<file id="2"><name>PackageInfo</name></file>'
+               b'</toc></xar>')
+        compressed = zlib.compress(toc)
+        header = b"xar!" + struct.pack(">HHQQI", 28, 1, len(compressed),
+                                       len(toc), 1)
+        self.assertEqual(ec.parse_xar_toc(header + compressed),
+                         ["Payload", "PackageInfo"])
+        with self.assertRaises(ValueError):
+            ec.parse_xar_toc(b"pas un xar du tout, vraiment pas")
+
+    def test_script_finition_garde_fous(self):
+        entry = ec.find_model(CATALOG, "MacBookPro9,2")
+        script = ec.finish_script(entry)
+        for piece in ec.KIT_PIECES:
+            self.assertIn(piece["sha256"], script)
+        self.assertIn(ec.HAO_PIN, script)
+        self.assertIn("diskutil list", script)
+        self.assertIn("EFFACER $TARGET_DISK", script)
+        self.assertIn("read -r TARGET_DISK", script)
+        self.assertNotIn("diskutil eraseDisk", script)
+        self.assertNotIn("asr restore", script)
+
+    def test_lisez_moi(self):
+        entry = ec.find_model(CATALOG, "MacBookPro11,1")
+        texte = ec.lisez_moi(entry)
+        self.assertIn("finish-on-mac.command", texte)
+        self.assertIn("kmutil", texte)
+        self.assertIn("untested", texte)
+
+
 if __name__ == "__main__":
     unittest.main()
