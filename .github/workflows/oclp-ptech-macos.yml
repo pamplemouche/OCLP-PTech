@@ -12,10 +12,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12", architecture: "x64"}
-      - name: Dependencies (requirements.txt + pyinstaller)
+      - name: Dependencies (wxPython PyPI + requirements.txt + pyinstaller)
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install wxPython
+          grep -vi wxpython requirements.txt > /tmp/req.txt
+          pip install -r /tmp/req.txt
           pip install pyinstaller
       - name: Smoke import dependencies
         run: python -c "import wx, objc, Foundation, AppKit, requests, colorama, termcolor, packaging, markdown2, applescript; print('smoke imports OK')"
