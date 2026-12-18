@@ -16,7 +16,9 @@ for d in ["golden","payloads","oclp_r"]:
 for f in ["requirements.txt","payloads.dmg"]:
     if (ROOT/f).exists(): cmd += ["--add-data",f"{ROOT/f}:."]
 cmd += ["--target-arch", __import__("os").environ.get("PTECH_TARGET_ARCH","x86_64")]
-cmd.append(str(entry))
+launcher=ROOT/"scripts"/"ptech_launcher.py"
+launcher.write_text("from oclp_r.application_entry import *\n")
+cmd.append(str(launcher))
 print("+"," ".join(cmd)); subprocess.check_call(cmd,cwd=ROOT)
 app=ROOT/"dist/OCLP-PTech.app"
 assert (app/"Contents/MacOS/OCLP-PTech").exists(), "app binary missing"
