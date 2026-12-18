@@ -73,7 +73,7 @@ jobs:
               def __getattr__(self, name): return _Dummy()
           def __getattr__(name): return _Dummy()
           PYEOF
-          for m in objc CoreFoundation Foundation; do cp stubs/_magic.py stubs/$m.py; done
+          for m in objc CoreFoundation Foundation py_sip_xnu; do cp stubs/_magic.py stubs/$m.py; done
           printf '' > stubs/PyObjCTools/__init__.py
           cp stubs/_magic.py stubs/PyObjCTools/Conversion.py
           echo "PYTHONPATH=$GITHUB_WORKSPACE/stubs" >> "$GITHUB_ENV"
