@@ -161,6 +161,10 @@ l'image finale sous Windows ; elle prépare tout le reste.
 
 ## Version macOS, BaseSystem, kexts automatiques, injecteur (v0.5.1)
 
+### Config exprès selon processeur (v0.6.0)
+
+Intel et AMD ne reçoivent **pas** la même sélection. **Intel** : Lilu/VirtualSMC/WhateverGreen, AppleALC si audio, IntelMausi/AirportItlwm seulement si cartes Intel détectées, SMBIOS iMac/MacBookPro selon génération et portable/desktop, `alcid=1`, `igfxonln=1` portable, SSDT EC-USBX/PNLF/PLUG (+AWAC/PMC selon génération). **AMD Ryzen** : Lilu/VirtualSMC + AMDRyzenCPUPowerManagement + SMCAMDProcessor (0.7.2f1) + AppleMCEReporterDisabler codeless généré + RestrictEvents 1.1.6, WhateverGreen seulement si GPU AMD supporté (Polaris/Navi, `agdpmod=pikera` si Navi), RealtekRTL8111/LucyRTL8125/AtherosE2200/AirportBrcmFixup selon cartes détectées, jamais IntelMausi/AirportItlwm sans carte Intel réelle, SMBIOS iMacPro1,1/MacPro7,1, quirks `ProvideCurrentCpuInfo` + `CustomSMBIOSGuid`, **patches kernel AMD Vanilla épinglés** (AMD-OSX `eaf52ef`, nombre de cœurs WMI injecté dans le patch `cpuid_cores_per_package`) et SSDT EC-USBX/CPUR (desktop) ou EC-USBX-LAPTOP/PNLF (portable), SSDT Dortania épinglés (`60029d4`, signature AML vérifiée). NVIDIA Kepler = avertissement root patches OCLP, Pascal/RTX = aucun driver, WhateverGreen non ajouté à l'aveugle. Justifications affichées par kext et par config (GUI, CLI, `hardware.txt`). Golden Gate 27 : config hao conservée, profil non appliqué, AMD reste hors route hao (Intel uniquement).
+
 Carte « VERSION macOS » dans la GUI, `--macos` en CLI :
 13.7 Ventura, 14.8 Sonoma, 15.7 Sequoia, 26.7 Tahoe (dernier
 Intel natif), 27.2.1 Golden Gate (expérimental, route hao).

@@ -617,7 +617,10 @@ class TestKextsAutomatiques(unittest.TestCase):
                network_devices=["Realtek PCIe GbE Family Controller",
                                 "Broadcom 802.11ac Network Adapter"])
         names = self._names(h)
-        self.assertEqual(names, ["Lilu", "VirtualSMC", "WhateverGreen"])
+        self.assertNotIn("AppleALC", names)
+        self.assertNotIn("IntelMausi", names)
+        self.assertIn("RealtekRTL8111", names)
+        self.assertIn("AirportBrcmFixup", names)
 
     def test_inconnu_prudent_sans_wifi_devine(self):
         names = self._names(hw())  # audio/réseau inconnus (None)
@@ -670,3 +673,133 @@ class TestKextsAutomatiques(unittest.TestCase):
         args = ec.build_parser().parse_args(
             ["--disable-kext", "AppleALC", "--disable-kext", "itlwm"])
         self.assertEqual(args.disable_kext, ["AppleALC", "itlwm"])
+
+
+class TestKextsConfigAmdIntel(unittest.TestCase):
+    def _decisions(self, h, macos="15.7"):
+        return ec.decide_kexts(h, ec.find_macos(macos))
+
+    def _names(self, h, macos="15.7"):
+        return [d.name for d in self._decisions(h, macos)]
+
+    def test_amd_ryzen_realtek_pas_intel(self):
+        h = hw(cpu="AMD Ryzen 5 5600", cpu_cores=6,
+               gpus=["AMD Radeon RX 580"],
+               audio_devices=["Realtek High Definition Audio"],
+               network_devices=["Realtek PCIe GbE Family Controller"])
+        names = self._names(h)
+        for expected in ("Lilu", "VirtualSMC", "AMDRyzenCPUPowerManagement",
+                         "SMCAMDProcessor", "AppleMCEReporterDisabler",
+                         "RestrictEvents", "WhateverGreen", "RealtekRTL8111"):
+            self.assertIn(expected, names)
+        self.assertNotIn("IntelMausi", names)
+        self.assertNotIn("itlwm", names)
+        self.assertNotIn("AirportItlwm", names)
+        warnings = [d for d in self._decisions(h) if d.warning]
+        self.assertTrue(any("AMD Vanilla" in d.name for d in warnings))
+        # ordre : AMDRyzenCPUPowerManagement avant SMCAMDProcessor
+        self.assertLess(names.index("AMDRyzenCPUPowerManagement"),
+                        names.index("SMCAMDProcessor"))
+
+    def test_amd_wifi_intel_detecte(self):
+        h = hw(cpu="AMD Ryzen 7 5800X", cpu_cores=8,
+               gpus=["AMD Radeon RX 6600"], audio_devices=[],
+               network_devices=["Intel(R) Wi-Fi 6 AX200",
+                                "Realtek Gaming 2.5GbE Family Controller"])
+        names = self._names(h)
+        self.assertIn("itlwm", names)               # carte Intel reelle
+        self.assertIn("LucyRTL8125Ethernet", names)
+        self.assertNotIn("IntelMausi", names)       # pas d'Ethernet Intel
+        profile = ec.decide_config(h, ec.find_macos("15.7"))
+        self.assertIn("agdpmod=pikera", profile.boot_args)
+
+    def test_nvidia_pascal_rtx_avertissement(self):
+        for gpu in ("NVIDIA GeForce GTX 1070", "NVIDIA GeForce RTX 4070"):
+            h = hw(cpu="Intel Core i7-6700K", gpus=[gpu],
+                   audio_devices=[], network_devices=[])
+            decisions = self._decisions(h)
+            names = [d.name for d in decisions]
+            self.assertNotIn("WhateverGreen", names, gpu)
+            self.assertTrue(any(d.warning and "NVIDIA" in d.name
+                                for d in decisions), gpu)
+        kepler = hw(cpu="Intel Core i7-4770K",
+                    gpus=["NVIDIA GeForce GTX 780"],
+                    audio_devices=[], network_devices=[])
+        decisions = self._decisions(kepler, "14.8")
+        self.assertIn("WhateverGreen", [d.name for d in decisions])
+        self.assertTrue(any(d.warning and "Kepler" in d.name
+                            for d in decisions))
+
+    def test_config_intel_vs_amd_differente(self):
+        intel = hw(cpu="Intel(R) Core(TM) i5-4300U",
+                   gpus=["Intel(R) HD Graphics 4400"],
+                   audio_devices=["Realtek High Definition Audio"],
+                   network_devices=[])
+        amd = hw(cpu="AMD Ryzen 5 5600", cpu_cores=6,
+                 gpus=["AMD Radeon RX 580"], audio_devices=[],
+                 network_devices=[])
+        pi = ec.decide_config(intel, ec.find_macos("15.7"))
+        pa = ec.decide_config(amd, ec.find_macos("15.7"))
+        self.assertEqual(pi.smbios, "MacBookPro11,1")
+        self.assertEqual(pa.smbios, "MacPro7,1")
+        self.assertIn("igfxonln=1", pi.boot_args)
+        self.assertIn("alcid=1", pi.boot_args)
+        self.assertTrue(pa.amd_kernel_patches)
+        self.assertFalse(pi.amd_kernel_patches)
+        self.assertTrue(pa.kernel_quirks["ProvideCurrentCpuInfo"])
+        self.assertFalse(pi.kernel_quirks["ProvideCurrentCpuInfo"])
+        self.assertTrue(pa.kernel_quirks["CustomSMBIOSGuid"])
+        self.assertIn("SSDT-CPUR.aml", pa.ssdt)
+        self.assertIn("SSDT-PNLF.aml", pi.ssdt)
+        self.assertNotEqual(pi.to_dict(), pa.to_dict())
+
+    def test_apply_config_amd_patches_et_ssdt(self):
+        import plistlib
+        with tempfile.TemporaryDirectory() as tmp:
+            esp = Path(tmp) / "esp"
+            oc = esp / "EFI" / "OC"
+            oc.mkdir(parents=True)
+            with (oc / "config.plist").open("wb") as fh:
+                plistlib.dump({"PlatformInfo": {"Generic": {}},
+                               "Kernel": {"Quirks": {}, "Patch": []},
+                               "NVRAM": {"Add": {}}}, fh)
+            amd_patches = {"Kernel": {"Patch": [
+                {"Comment": "algrey | Force cpuid_cores_per_package to "
+                            "constant (user-specified) | 13.3+",
+                 "Find": bytes.fromhex("c1e81a0000"),
+                 "Replace": bytes.fromhex("ba00000000"),
+                 "Enabled": True, "Count": 1, "Arch": "x86_64",
+                 "MinKernel": "22.4.0", "MaxKernel": "25.99.99"},
+                {"Comment": "algrey | autre patch", "Find": b"\x00",
+                 "Replace": b"\x90", "Enabled": True, "Count": 1,
+                 "Arch": "x86_64", "MinKernel": "17.0.0",
+                 "MaxKernel": "25.99.99"}]}}
+            def fetcher(url):
+                if url.endswith("patches.plist"):
+                    return plistlib.dumps(amd_patches)
+                return b"SSDT" + b"\x00" * 32
+            h = hw(cpu="AMD Ryzen 5 5600", cpu_cores=6,
+                   gpus=["AMD Radeon RX 580"], audio_devices=[],
+                   network_devices=[])
+            profile = ec.decide_config(h, ec.find_macos("15.7"))
+            result = ec.apply_config_profile(
+                esp, profile, h, log=lambda *a: None, fetcher=fetcher)
+            self.assertEqual(result["amd_patches"], 2)
+            self.assertIn("SSDT-CPUR.aml", result["ssdt"])
+            with (oc / "config.plist").open("rb") as fh:
+                cfg = plistlib.load(fh)
+            self.assertEqual(cfg["PlatformInfo"]["Generic"]
+                             ["SystemProductName"], "MacPro7,1")
+            self.assertEqual(cfg["PlatformInfo"]["UpdateSMBIOSMode"],
+                             "Custom")
+            core_patch = cfg["Kernel"]["Patch"][0]
+            self.assertEqual(core_patch["Replace"][1], 6)  # coeurs injectes
+            self.assertTrue(cfg["Kernel"]["Quirks"]["ProvideCurrentCpuInfo"])
+            self.assertTrue((oc / "ACPI" / "SSDT-CPUR.aml").is_file())
+
+    def test_mce_disabler_codeless(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = ec.make_mce_disabler(Path(tmp), log=lambda *a: None)
+            self.assertTrue((bundle / "Contents" / "Info.plist").is_file())
+            self.assertFalse((bundle / "Contents" / "MacOS").exists())
+

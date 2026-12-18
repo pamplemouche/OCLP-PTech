@@ -59,7 +59,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 APP_NAME = "PTech EFI Creator"
-VERSION = "0.5.2"
+VERSION = "0.6.0"
 
 # Pièces épinglées (mêmes pins que golden/ du repo OCLP-PTech).
 OPENCORE_VERSION = "1.0.8"
@@ -317,6 +317,7 @@ class Hardware:
     gpus: list[str] = field(default_factory=list)
     motherboard: str = ""
     ram_gb: float | None = None
+    cpu_cores: int | None = None
     # None = inconnu (détection absente/ancienne), [] = détecté : aucun.
     audio_devices: list[str] | None = None
     network_devices: list[str] | None = None
@@ -368,6 +369,7 @@ $network = Get-CimInstance Win32_NetworkAdapter |
   manufacturer   = $system.Manufacturer
   model          = $system.Model
   cpu            = $cpu.Name
+  cpu_cores      = $cpu.NumberOfCores
   gpus           = @($gpus)
   motherboard    = ($board.Manufacturer + ' ' + $board.Product).Trim()
   ram_bytes      = [int64]$system.TotalPhysicalMemory
@@ -407,6 +409,7 @@ def parse_wmi_json(text: str) -> Hardware:
         gpus=[g.strip() for g in gpus if g and g.strip()],
         motherboard=(data.get("motherboard") or "").strip(),
         ram_gb=(ram / (1024 ** 3)) if ram else None,
+        cpu_cores=(int(data["cpu_cores"]) if data.get("cpu_cores") else None),
         audio_devices=_names("audio_devices", "audio"),
         network_devices=_names("network_devices", "network", "networks"),
         raw=data,
@@ -849,7 +852,7 @@ def ensure_boot_efi(esp: Path, opencore_zip: Path, log=print) -> None:
 
     Le builder hao ne produit que EFI/OC : sans BOOT, le firmware ne
     trouve rien a demarrer sur un disque externe. On extrait le
-    BOOTx64.efi de la release OpenCore epinglee.
+    BOOTx64.efi de la release OpenCore épinglée.
     """
     boot = esp / "EFI" / "BOOT" / "BOOTx64.efi"
     if boot.is_file():
@@ -886,6 +889,7 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
                  if with_kexts else [])
     if injector == "none":
         decisions = [d for d in decisions if not d.injector]
+    profile = decide_config(hw, macos)
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     esp = out_dir / "esp"
@@ -907,6 +911,7 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
         decision = (f"\n{proposal.decision_line()}\n"
                     f"Justification : {proposal.justification}\n")
     kext_lines = "".join(f"Kext décidé : {d.line()}\n" for d in decisions)
+    kext_lines += "".join(line + "\n" for line in profile.lines())
     (out_dir / "hardware.txt").write_text(
         hw.report() + decision
         + f"Cible : {entry['model']} ({entry['status']})\n"
@@ -959,6 +964,13 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
     if removed:
         log("Binaires Apple retirés de la sortie : " + ", ".join(removed))
     applied = apply_efi_options(esp, options)
+    if macos["id"].startswith("27"):
+        # Golden Gate : config hao/OCLP prouvée, on ne la reecrit pas.
+        log("Config Golden Gate : profil hao conservé, config "
+            "automatique non appliquée.")
+        config_applied = {"skipped": "golden-gate-hao"}
+    else:
+        config_applied = apply_config_profile(esp, profile, hw, log)
     log(f"Options appliquées au config.plist : boot-args "
         f"« {applied['boot_args']} », HideVerbose={options.hide_verbose}")
     if with_kexts:
@@ -984,6 +996,8 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
         "options": options.to_dict(),
         "macos": macos["id"],
         "kexts": [{"name": d.name, "reason": d.reason} for d in decisions],
+        "config_profile": profile.to_dict(),
+        "config_applied": config_applied,
     }
     log(f"EFI générée : {esp}")
     log(f"Archive     : {zip_path} (sha256 {result['zip_sha256']})")
@@ -1439,7 +1453,7 @@ def prepare_kit(entry: dict, hw: Hardware, out_dir: Path,
 # - Un injecteur codeless n'est PAS un driver : il fait matcher un
 #   driver existant sur un device-id voisin et injecte des
 #   propriétés. Accélération non garantie, Metal impossible si le
-#   GPU ne le supporte pas matériellement.
+#   GPU ne le supporté pas matériellement.
 
 MACOS_VERSIONS = [
     {"id": "13.7", "name": "Ventura", "kernel": "22.0.0",
@@ -1616,6 +1630,29 @@ KEXT_CATALOG = [
     {"name": "itlwm", "repo": "OpenIntelWireless/itlwm",
      "version": "v2.3.0", "role": "Wi-Fi Intel via HeliPort",
      "min_kernel": "19.0.0", "max_kernel": "25.99.99"},
+    {"name": "RestrictEvents", "repo": "acidanthera/RestrictEvents",
+     "version": "1.1.6", "role": "CPU AMD / SMBIOS MacPro7,1, sbvmm",
+     "min_kernel": "18.0.0", "max_kernel": ""},
+    {"name": "AMDRyzenCPUPowerManagement",
+     "repo": "trulyspinach/SMCAMDProcessor", "version": "0.7.2f1",
+     "role": "power management CPU AMD Ryzen",
+     "min_kernel": "18.0.0", "max_kernel": ""},
+    {"name": "SMCAMDProcessor",
+     "repo": "trulyspinach/SMCAMDProcessor", "version": "0.7.2f1",
+     "role": "capteurs CPU AMD (plugin VirtualSMC, après AMDRyzenCPUPowerManagement)",
+     "min_kernel": "18.0.0", "max_kernel": ""},
+    {"name": "RealtekRTL8111", "repo": "Mieze/RTL8111_driver_for_OS_X",
+     "version": "v3.0.0", "role": "Ethernet Realtek RTL8111/8168",
+     "min_kernel": "18.0.0", "max_kernel": ""},
+    {"name": "LucyRTL8125Ethernet", "repo": "Mieze/LucyRTL8125Ethernet",
+     "version": "v1.2.4", "role": "Ethernet Realtek RTL8125 2.5GbE",
+     "min_kernel": "18.0.0", "max_kernel": ""},
+    {"name": "AtherosE2200Ethernet", "repo": "Mieze/AtherosE2200Ethernet",
+     "version": "v2.4.0", "role": "Ethernet Atheros/Killer E220x",
+     "min_kernel": "18.0.0", "max_kernel": ""},
+    {"name": "AirportBrcmFixup", "repo": "acidanthera/AirportBrcmFixup",
+     "version": "2.2.1", "role": "Wi-Fi Broadcom (fixup, root patch OCLP souvent requis Sonoma+)",
+     "min_kernel": "14.0.0", "max_kernel": ""},
 ]
 KEXT_NOTES = [
     "USB : pas de kext générique fiable, mapper ses ports "
@@ -1663,14 +1700,15 @@ class KextDecision:
     reason: str
     kext: dict | None = None        # entrée KEXT_CATALOG, si kext téléchargé
     injector: str | None = None     # profil injecteur codeless, si généré
+    warning: bool = False           # avertissement, rien a installer
 
     def line(self) -> str:
-        return f"{self.name} — {self.reason}"
+        return f"{'⚠ ' if self.warning else ''}{self.name} — {self.reason}"
 
 
 def _is_intel_wifi(name: str) -> bool:
     return bool(re.search(r"intel", name or "", re.I) and re.search(
-        r"wireless|wi-?fi|802\.11|dual band|\bAX\d{3}\b|\bAC \d{4}\b",
+        r"wireless|wi-?fi|802\.11|dual band|\bAX\d{3}\b|\bAC \d{4}\b|centrino",
         name or "", re.I))
 
 
@@ -1681,24 +1719,83 @@ def _is_intel_ethernet(name: str) -> bool:
                               r"connection", name or "", re.I))
 
 
+def cpu_vendor(cpu: str) -> str:
+    """Vendeur CPU d'après le nom WMI : amd | intel | inconnu."""
+    name = cpu or ""
+    if re.search(r"\bAMD\b|Ryzen|Threadripper|EPYC|Athlon", name, re.I):
+        return "amd"
+    if re.search(r"Intel|Core\(TM\)|Celeron|Pentium|Xeon", name, re.I):
+        return "intel"
+    return "inconnu"
+
+
+def _gpu_flags(gpus: list[str]) -> dict:
+    """Familles GPU presentes (toutes, pas seulement la prioritaire)."""
+    text = " | ".join(gpus or [])
+    return {
+        "text": text,
+        "intel_igpu": bool(re.search(
+            r"Intel.*(HD|UHD|Iris) Graphics|Intel\(R\) HD Graphics", text, re.I)),
+        "amd_supportéd": bool(re.search(
+            r"Radeon (RX ?[45]\d\d|RX ?[56]\d{3}|Pro (W|Vega|[45]\d\d)|"
+            r"VII|Vega (56|64|Frontier))", text, re.I)),
+        "amd_navi": bool(re.search(r"Radeon RX ?[56]\d{3}", text, re.I)),
+        "amd_apu": bool(re.search(
+            r"Radeon (Vega [0-9]+ Graphics|Graphics$)|AMD Radeon\(TM\) Graphics",
+            text, re.I)) and not re.search(r"Radeon RX", text, re.I),
+        "amd_legacy": bool(re.search(
+            r"Radeon (HD ?[5-8]\d{3}|R[579] \d{3})", text, re.I)),
+        "amd_rx7000": bool(re.search(r"Radeon RX ?7\d{3}", text, re.I)),
+        "kepler": bool(re.search(r"GeForce (GT ?[67]\d\d|GTX ?[67]\d\d)", text, re.I)),
+        "nvidia_unsupported": bool(re.search(
+            r"GeForce (GTX ?(9\d\d|1[0-9]\d\d)|RTX)", text, re.I)),
+    }
+
+
+def _is_realtek_ethernet(name: str) -> bool:
+    return bool(re.search(r"realtek", name or "", re.I) and re.search(
+        r"gbe|ethernet|gigabit|rtl81|family controller", name or "", re.I))
+
+
+def _is_atheros_ethernet(name: str) -> bool:
+    return bool(re.search(r"atheros|killer e2", name or "", re.I)
+                and not re.search(r"wireless|wi-?fi|802\.11", name or "", re.I))
+
+
+def _is_broadcom_wifi(name: str) -> bool:
+    return bool(re.search(r"broadcom", name or "", re.I) and re.search(
+        r"802\.11|wireless|wi-?fi|airport", name or "", re.I))
+
+
 def decide_kexts(hw: Hardware, entry: dict,
                  disabled=None, force_wifi: bool = False,
                  force_injector: bool = False) -> list[KextDecision]:
-    """Choix AUTOMATIQUE des kexts selon le hardware détecté.
+    """Choix AUTOMATIQUE des kexts selon le hardware REEL détecté.
 
-    Base toujours (Lilu/VirtualSMC/WhateverGreen), AppleALC si audio
-    détecté et macOS compatible, IntelMausi si Ethernet Intel,
-    AirportItlwm/itlwm si Wi-Fi Intel, injecteur GPU si GPU sans
-    kext dédié (Celeron 1000M). Inconnu (détection absente) : choix
-    prudent documenté = AppleALC + IntelMausi inclus (ils ne matchent
-    que le hardware compatible, inertes sinon), pas de Wi-Fi deviné.
-    `disabled` = override avancé, noms à retirer.
+    Intel et AMD ne recoivent PAS la meme selection :
+    - Intel : Lilu/VirtualSMC/WhateverGreen (iGPU ou dGPU supporté),
+      AppleALC si audio, IntelMausi/AirportItlwm seulement si cartes
+      Intel détectées, injecteur GPU orphelin (Celeron 1000M).
+    - AMD : Lilu/VirtualSMC + AMDRyzenCPUPowerManagement +
+      SMCAMDProcessor + AppleMCEReporterDisabler (codeless généré) +
+      RestrictEvents ; WhateverGreen seulement si GPU AMD supporté ;
+      jamais IntelMausi/AirportItlwm sans carte Intel détectée ;
+      Realtek/Atheros/Broadcom selon cartes détectées ; avertissement
+      patches kernel AMD Vanilla (Kernel.Patch, voir decide_config).
+    - NVIDIA Kepler/Pascal/RTX : avertissement par version macOS,
+      pas de WhateverGreen aveugle.
+    Inconnu (detection absente, CPU inconnu) : choix prudent
+    documente AppleALC + IntelMausi, jamais de Wi-Fi devine.
+    `disabled` = override avance, noms a retirer.
     """
     if entry["id"].startswith("27"):
         return []  # Golden Gate : kexts des packs hao, pas Acidanthera
     kernel = _kernel_tuple(entry["kernel"])
     by_name = {k["name"]: k for k in KEXT_CATALOG}
     decisions: list[KextDecision] = []
+    vendor = cpu_vendor(hw.cpu)
+    gpu = _gpu_flags(hw.gpus)
+    gpu_fam, gpu_label = gpu_family(hw.gpus)
 
     def add(name: str, reason: str) -> None:
         kext = by_name[name]
@@ -1708,37 +1805,133 @@ def decide_kexts(hw: Hardware, entry: dict,
             return
         decisions.append(KextDecision(name, reason, kext=kext))
 
-    add("Lilu", "base toujours (framework de patching, premier)")
-    add("VirtualSMC", "base toujours (émulation SMC)")
-    add("WhateverGreen", "base toujours (patches GPU)")
+    def warn(name: str, reason: str) -> None:
+        decisions.append(KextDecision(name, reason, warning=True))
+
+    cpu_label = hw.cpu or "CPU inconnu"
+    add("Lilu", f"base ({cpu_label}) : framework de patching, premier")
+    add("VirtualSMC", "base : émulation SMC"
+        + (" (plugins AMD ci-dessous)" if vendor == "amd" else ""))
+
+    if vendor == "amd":
+        add("AMDRyzenCPUPowerManagement",
+            f"CPU AMD détecté ({cpu_label}) -> power management Ryzen")
+        add("SMCAMDProcessor",
+            "CPU AMD -> capteurs VirtualSMC (après AMDRyzenCPUPowerManagement)")
+        decisions.append(KextDecision(
+            "AppleMCEReporterDisabler",
+            "CPU AMD -> désactive AppleIntelMCEReporter (panic AMD), "
+            "codeless généré par l'app", injector="apple-mce-disabler"))
+        add("RestrictEvents",
+            "CPU AMD -> nom CPU / SMBIOS MacPro7,1-iMacPro1,1, sbvmm")
+        warn("Patches kernel AMD Vanilla",
+             "OBLIGATOIRES sur AMD : Kernel.Patch (AMD-OSX/AMD_Vanilla "
+             "épinglé, cœur ajusté) appliqués par la config automatique "
+             "(decide_config), les kexts seuls ne suffisent pas")
+        if gpu["amd_supportéd"]:
+            add("WhateverGreen",
+                f"GPU AMD supporté détecté ({gpu['text']}) -> WhateverGreen")
+        elif gpu["amd_apu"]:
+            warn("GPU AMD APU",
+                 f"iGPU AMD détecté ({gpu['text']}) : pas de driver natif, "
+                 "NootedRed requis (non épinglé ici), WhateverGreen non ajouté")
+        elif gpu["amd_rx7000"] or gpu["amd_legacy"]:
+            warn("GPU AMD non supporté",
+                 f"GPU détecté ({gpu['text']}) : aucun driver macOS "
+                 f"{entry['id']} (RX 7000 / GCN legacy), WhateverGreen non ajouté")
+        elif not hw.gpus:
+            warn("GPU inconnu",
+                 "CPU AMD sans GPU détecté : WhateverGreen non ajouté "
+                 "à l'aveugle, GPU AMD supporté (Polaris/Navi) requis")
+    else:
+        # Intel ou inconnu : WhateverGreen si GPU patchable ou inconnu,
+        # jamais pour du NVIDIA non supporté seul.
+        if gpu["intel_igpu"] or gpu["amd_supportéd"] or gpu["kepler"]:
+            add("WhateverGreen",
+                f"GPU détecté ({gpu['text']}) -> patches WhateverGreen")
+        elif gpu["nvidia_unsupported"]:
+            warn("WhateverGreen non ajouté",
+                 f"GPU NVIDIA non supporté seul ({gpu['text']}) : "
+                 "WhateverGreen ne crée pas de driver")
+        elif not hw.gpus:
+            add("WhateverGreen", "GPU inconnu -> WhateverGreen par défaut "
+                                 "prudent (inerte sans GPU compatible)")
+
+    if gpu["kepler"]:
+        warn("NVIDIA Kepler",
+             f"GPU Kepler détecté ({gpu['text']}) : natif jusqu'à Big Sur, "
+             f"macOS {entry['id']} = root patches OCLP requis, "
+             "acceleration non garantie")
+    if gpu["nvidia_unsupported"]:
+        warn("NVIDIA Maxwell/Pascal/RTX",
+             f"GPU détecté ({gpu['text']}) : aucun driver macOS "
+             f"{entry['id']} (Pascal = web drivers High Sierra seulement, "
+             "RTX = jamais), utiliser iGPU/GPU AMD")
+    if vendor != "amd" and gpu["amd_rx7000"]:
+        warn("GPU AMD RX 7000",
+             f"GPU détecté ({gpu['text']}) : aucun driver macOS, "
+             "WhateverGreen ne suffit pas")
 
     if hw.audio_devices:
-        add("AppleALC", f"audio détecté ({hw.audio_devices[0]}) → AppleALC")
-    elif hw.audio_devices is None:
-        add("AppleALC", "audio inconnu → AppleALC par défaut prudent "
+        add("AppleALC", f"audio détecté ({hw.audio_devices[0]}) -> AppleALC "
+                        "(alcid à ajuster au codec)")
+    elif hw.audio_devices is None and vendor != "amd":
+        add("AppleALC", "audio inconnu -> AppleALC par défaut prudent "
                         "(inerte si codec incompatible)")
-    # audio_devices == [] : aucun audio détecté, pas d'AppleALC.
+    elif hw.audio_devices is None:
+        warn("Audio inconnu",
+             "CPU AMD, audio non détecté : AppleALC non devine, "
+             "verifier le codec puis --disable-kext/ajout manuel")
 
     networks = hw.network_devices
     wifi_dev = next((n for n in networks or [] if _is_intel_wifi(n)), None)
     eth_dev = next((n for n in networks or [] if _is_intel_ethernet(n)), None)
+    realtek_dev = next((n for n in networks or [] if _is_realtek_ethernet(n)), None)
+    atheros_dev = next((n for n in networks or [] if _is_atheros_ethernet(n)), None)
+    brcm_wifi = next((n for n in networks or [] if _is_broadcom_wifi(n)), None)
     if eth_dev:
-        add("IntelMausi", f"Ethernet Intel détecté ({eth_dev}) → IntelMausi")
-    elif networks is None:
-        add("IntelMausi", "réseau inconnu → IntelMausi par défaut prudent "
+        add("IntelMausi", f"Ethernet Intel détecté ({eth_dev}) -> IntelMausi")
+    elif networks is None and vendor != "amd":
+        add("IntelMausi", "réseau inconnu -> IntelMausi par défaut prudent "
                           "(inerte si Ethernet non Intel)")
+    if realtek_dev:
+        if re.search(r"8125|2\.5", realtek_dev, re.I):
+            add("LucyRTL8125Ethernet",
+                f"Ethernet Realtek 2.5GbE détecté ({realtek_dev}) "
+                "-> LucyRTL8125Ethernet")
+        else:
+            add("RealtekRTL8111",
+                f"Ethernet Realtek détecté ({realtek_dev}) -> RealtekRTL8111")
+    if atheros_dev:
+        add("AtherosE2200Ethernet",
+            f"Ethernet Atheros/Killer détecté ({atheros_dev}) "
+            "-> AtherosE2200Ethernet")
+    if brcm_wifi:
+        add("AirportBrcmFixup",
+            f"Wi-Fi Broadcom détecté ({brcm_wifi}) -> AirportBrcmFixup "
+            "(Sonoma+ : root patches OCLP souvent requis)")
+    for dev in networks or []:
+        if re.search(r"broadcom", dev, re.I) and re.search(
+                r"ethernet|gigabit|netlink", dev, re.I):
+            warn("Ethernet Broadcom",
+                 f"carte détectée ({dev}) : pas de kext épinglé fiable "
+                 "(BCM5722D legacy / natif selon modele), à vérifier")
+        if re.search(r"realtek", dev, re.I) and re.search(
+                r"wireless|wi-?fi|802\.11|8821|8822|8852", dev, re.I):
+            warn("Wi-Fi Realtek",
+                 f"carte détectée ({dev}) : aucun kext Wi-Fi Realtek "
+                 "macOS fiable, remplacer par Intel/Broadcom")
     wifi_name = "AirportItlwm" if kernel <= (23, 99, 99) else "itlwm"
     if wifi_dev:
-        add(wifi_name, f"Wi-Fi Intel détecté ({wifi_dev}) → {wifi_name}")
+        add(wifi_name, f"Wi-Fi Intel détecté ({wifi_dev}) -> {wifi_name}")
     elif force_wifi:
-        add(wifi_name, f"Wi-Fi Intel forcé (--wifi) → {wifi_name}")
+        add(wifi_name, f"Wi-Fi Intel forcé (--wifi) -> {wifi_name}")
 
-    gpu_fam, gpu_label = gpu_family(hw.gpus)
     if force_injector or gpu_fam == "intel-hd-ivy" or re.search(
             r"Celeron[^0-9]*1000M", hw.cpu or "", re.I):
         reason = ("injecteur forcé (--injector gpu)" if force_injector else
                   f"GPU sans kext dédié ({gpu_label or 'Intel HD Celeron 1000M'})"
-                  " → injecteur codeless automatique")
+                  " -> injecteur codeless automatique")
         decisions.append(KextDecision(
             "PTechIntelHDInjector", reason, injector="celeron-1000m"))
 
@@ -1749,6 +1942,238 @@ def decide_kexts(hw: Hardware, entry: dict,
                      and not (d.injector and "injector" in off)]
     return decisions
 
+
+
+# --- config exprès complète selon processeur / plateforme ------------
+# Pas seulement les kexts : SMBIOS, boot-args, quirks Kernel/Booter,
+# patches kernel AMD Vanilla et SSDT de base, décidés depuis le
+# hardware détecté, justifications affichées. Intel et AMD n'ont
+# volontairement PAS la même config.
+
+AMD_VANILLA_PIN = "eaf52ef292abf4ebec899df6d48626569ba50cc6"
+AMD_VANILLA_PATCHES_URL = (
+    "https://raw.githubusercontent.com/AMD-OSX/AMD_Vanilla/"
+    f"{AMD_VANILLA_PIN}/patches.plist")
+DORTANIA_ACPI_PIN = "60029d4fff6d56e210e5f682f6dd6508c4bb3343"
+DORTANIA_ACPI_URL = (
+    "https://raw.githubusercontent.com/dortania/Getting-Started-With-ACPI/"
+    f"{DORTANIA_ACPI_PIN}/extra-files/compiled/")
+
+
+@dataclass
+class ConfigProfile:
+    """Config OpenCore décidée automatiquement pour ce hardware."""
+    vendor: str                     # amd | intel | inconnu
+    smbios: str
+    boot_args: list[str] = field(default_factory=list)
+    kernel_quirks: dict = field(default_factory=dict)
+    booter_quirks: dict = field(default_factory=dict)
+    uefi_quirks: dict = field(default_factory=dict)
+    ssdt: list[str] = field(default_factory=list)
+    amd_kernel_patches: bool = False
+    justifications: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def lines(self) -> list[str]:
+        out = [f"Config {self.vendor.upper()} — SMBIOS {self.smbios}"]
+        out += [f"  {j}" for j in self.justifications]
+        out += [f"  ⚠ {w}" for w in self.warnings]
+        return out
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _is_laptop(hw: Hardware) -> bool:
+    return bool(re.search(r"\d(U|M|H|HQ|Y|G[147])\b|1000M|Mobile",
+                          hw.cpu or "", re.I))
+
+
+def decide_config(hw: Hardware, entry: dict) -> ConfigProfile:
+    """SMBIOS + boot-args + quirks + SSDT selon CPU/GPU détectés."""
+    vendor = cpu_vendor(hw.cpu)
+    gpu = _gpu_flags(hw.gpus)
+    laptop = _is_laptop(hw)
+    kernel = _kernel_tuple(entry["kernel"])
+    just: list[str] = []
+    warn: list[str] = []
+    boot_args: list[str] = []
+    if hw.audio_devices:
+        boot_args.append("alcid=1")
+        just.append(f"audio détecté ({hw.audio_devices[0]}) → alcid=1 "
+                    "(layout à ajuster au codec exact)")
+    booter = {"AvoidRuntimeDefrag": True, "EnableSafeModeSlide": True,
+              "EnableWriteUnprotector": False, "ProtectUefiServices": True,
+              "ProvideCustomSlide": True, "RebuildAppleMemoryMap": True,
+              "SetupVirtualMap": True, "SyncRuntimePermissions": True}
+    uefi = {"ReleaseUsbOwnership": True, "RequestBootVarRouting": True}
+
+    if vendor == "amd":
+        if gpu["amd_navi"]:
+            boot_args.append("agdpmod=pikera")
+            just.append(f"GPU Navi détecté ({gpu['text']}) → agdpmod=pikera "
+                        "(écran noir sans)")
+        if gpu["nvidia_unsupported"] and (gpu["amd_supported"] or gpu["amd_apu"]):
+            boot_args.append("-wegnoegpu")
+            just.append("NVIDIA non supporté à côté d'un GPU utilisable "
+                        "→ -wegnoegpu")
+        smbios = "MacPro7,1" if kernel >= (24, 0, 0) else "iMacPro1,1"
+        if gpu["amd_apu"] and laptop:
+            smbios = "MacBookPro16,2"
+            warn.append("APU AMD portable : NootedRed requis pour "
+                        "l'accélération iGPU (non épinglé ici)")
+        just.append(f"CPU AMD ({hw.cpu}) + GPU dédié/APU → SMBIOS {smbios} "
+                    "(pas d'iGPU Intel à émuler)")
+        if not hw.cpu_cores:
+            warn.append("nombre de cœurs inconnu : patch "
+                        "cpuid_cores_per_package AMD Vanilla à régler "
+                        "à la main (Replace, 2e octet = cœurs)")
+        warn.append("patches kernel AMD Vanilla obligatoires "
+                    "(Kernel.Patch épinglé AMD-OSX, appliqués à la "
+                    "génération) + SSDT-EC-USBX/CPUR selon plateforme ; "
+                    "Above4G Decoding / Resizable BAR à vérifier au BIOS")
+        return ConfigProfile(
+            vendor="amd", smbios=smbios, boot_args=boot_args,
+            kernel_quirks={
+                "AppleCpuPmCfgLock": False, "AppleXcpmCfgLock": False,
+                "CustomSMBIOSGuid": True, "DisableIoMapper": False,
+                "PanicNoKextDump": True, "PowerTimeoutKernelPanic": True,
+                "ProvideCurrentCpuInfo": True, "XhciPortLimit": False},
+            booter_quirks={**booter, "DevirtualiseMmio": False},
+            uefi_quirks=uefi,
+            ssdt=(["SSDT-EC-USBX-LAPTOP.aml", "SSDT-PNLF.aml"] if laptop
+                  else ["SSDT-EC-USBX-DESKTOP.aml", "SSDT-CPUR.aml"]),
+            amd_kernel_patches=True, justifications=just, warnings=warn)
+
+    # Intel (ou inconnu : profil Intel prudent, dit comme tel)
+    family = cpu_generation(hw.cpu) or "inconnu"
+    desktop_smbios = {"ivy-bridge": "iMac13,2", "haswell": "iMac14,2",
+                      "broadwell": "iMac16,2", "skylake": "iMac17,1",
+                      "kaby-lake": "iMac18,3", "coffee-lake": "iMac19,1"}
+    laptop_smbios = {"ivy-bridge": "MacBookPro9,2", "haswell": "MacBookPro11,1",
+                     "broadwell": "MacBookPro12,1", "skylake": "MacBookPro13,1",
+                     "kaby-lake": "MacBookPro14,1", "coffee-lake": "MacBookPro15,2"}
+    table = laptop_smbios if laptop else desktop_smbios
+    smbios = table.get(family, "iMac19,1")
+    if hw.is_mac:
+        smbios = hw.smbios_model
+        just.append(f"vrai Mac détecté ({smbios}) → SMBIOS conservé")
+    else:
+        just.append(f"CPU Intel {family} {'portable' if laptop else 'desktop'} "
+                    f"({hw.cpu or 'inconnu'}) → SMBIOS {smbios}")
+    if gpu["intel_igpu"] and laptop:
+        boot_args.append("igfxonln=1")
+        just.append("iGPU Intel portable → igfxonln=1 (réveil écran)")
+    if gpu["amd_navi"]:
+        boot_args.append("agdpmod=pikera")
+        just.append(f"GPU Navi détecté ({gpu['text']}) → agdpmod=pikera")
+    if gpu["nvidia_unsupported"] and gpu["intel_igpu"]:
+        boot_args.append("-wegnoegpu")
+        just.append("NVIDIA non supporté + iGPU Intel → -wegnoegpu, "
+                    "affichage sur iGPU")
+    if family in ("ivy-bridge", "haswell"):
+        warn.append("plateforme ancienne : framebuffer iGPU et "
+                    "root patches OCLP probablement requis selon macOS")
+    ssdt = (["SSDT-EC-USBX-LAPTOP.aml", "SSDT-PNLF.aml", "SSDT-PLUG-DRTNIA.aml"]
+            if laptop else
+            ["SSDT-EC-USBX-DESKTOP.aml", "SSDT-PLUG-DRTNIA.aml"]
+            + (["SSDT-AWAC.aml"] if family in ("coffee-lake",) else [])
+            + (["SSDT-PMC.aml"] if family in ("skylake", "kaby-lake",
+                                              "coffee-lake") else []))
+    return ConfigProfile(
+        vendor=vendor, smbios=smbios, boot_args=boot_args,
+        kernel_quirks={
+            "AppleCpuPmCfgLock": family in ("ivy-bridge", "haswell"),
+            "AppleXcpmCfgLock": family not in ("ivy-bridge",),
+            "CustomSMBIOSGuid": False, "DisableIoMapper": True,
+            "PanicNoKextDump": True, "PowerTimeoutKernelPanic": True,
+            "ProvideCurrentCpuInfo": False, "XhciPortLimit": False},
+        booter_quirks=booter, uefi_quirks=uefi, ssdt=ssdt,
+        amd_kernel_patches=False, justifications=just, warnings=warn)
+
+
+def _fetch_bytes(url: str) -> bytes:
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "PTech-EFI-Creator"})
+    with urllib.request.urlopen(request) as response:
+        return response.read()
+
+
+def apply_config_profile(esp: Path, profile: ConfigProfile, hw: Hardware,
+                         log=print, fetcher=None) -> dict:
+    """Applique SMBIOS/boot-args/quirks/SSDT/patches AMD au config.plist.
+
+    SSDT compilés Dortania épinglés (signature AML vérifiée), patches
+    AMD Vanilla épinglés avec nombre de cœurs injecté. fetcher
+    injectable pour les tests (aucun réseau).
+    """
+    import plistlib
+    fetch = fetcher or _fetch_bytes
+    config_path = esp / "EFI" / "OC" / "config.plist"
+    with config_path.open("rb") as handle:
+        config = plistlib.load(handle)
+    for line in profile.lines():
+        log(line)
+    generic = (config.setdefault("PlatformInfo", {})
+               .setdefault("Generic", {}))
+    generic["SystemProductName"] = profile.smbios
+    if profile.vendor == "amd":
+        config["PlatformInfo"]["UpdateSMBIOSMode"] = "Custom"
+    kernel_cfg = config.setdefault("Kernel", {})
+    kernel_cfg.setdefault("Quirks", {}).update(profile.kernel_quirks)
+    config.setdefault("Booter", {}).setdefault("Quirks", {}).update(
+        profile.booter_quirks)
+    config.setdefault("UEFI", {}).setdefault("Quirks", {}).update(
+        profile.uefi_quirks)
+    nvram = (config.setdefault("NVRAM", {}).setdefault("Add", {})
+             .setdefault("7C436110-AB2A-4BBB-A880-FE41995C9F82", {}))
+    args = [a for a in str(nvram.get("boot-args", "")).split()
+            if not a.startswith(("alcid=", "agdpmod="))]
+    for token in profile.boot_args:
+        if token not in args:
+            args.append(token)
+    nvram["boot-args"] = " ".join(args)
+
+    installed_ssdt = []
+    acpi_dir = esp / "EFI" / "OC" / "ACPI"
+    acpi_dir.mkdir(parents=True, exist_ok=True)
+    adds = config.setdefault("ACPI", {}).setdefault("Add", [])
+    for name in profile.ssdt:
+        data = fetch(DORTANIA_ACPI_URL + name)
+        if not data.startswith(b"SSDT"):
+            raise RuntimeError(f"SSDT invalide (signature AML absente) : {name}")
+        (acpi_dir / name).write_bytes(data)
+        adds[:] = [a for a in adds if a.get("Path") != name]
+        adds.append({"Comment": "PTech config automatique", "Enabled": True,
+                     "Path": name})
+        installed_ssdt.append(name)
+        log(f"SSDT installé : {name} (Dortania épinglé)")
+
+    patches_applied = 0
+    if profile.amd_kernel_patches:
+        raw = fetch(AMD_VANILLA_PATCHES_URL)
+        amd = plistlib.loads(raw)["Kernel"]["Patch"]
+        existing = kernel_cfg.setdefault("Patch", [])
+        existing[:] = [p for p in existing
+                       if not str(p.get("Comment", "")).startswith("algrey")]
+        for patch in amd:
+            patch = dict(patch)
+            if "cpuid_cores_per_package" in str(patch.get("Comment", "")):
+                if not hw.cpu_cores:
+                    log("⚠ patch cœurs AMD Vanilla ignoré : nombre de "
+                        "cœurs inconnu, à régler à la main")
+                    continue
+                replace = bytearray(patch["Replace"])
+                replace[1] = hw.cpu_cores
+                patch["Replace"] = bytes(replace)
+            existing.append(patch)
+            patches_applied += 1
+        log(f"Patches kernel AMD Vanilla appliqués : {patches_applied} "
+            f"(pin {AMD_VANILLA_PIN[:12]}, cœurs={hw.cpu_cores})")
+    with config_path.open("wb") as handle:
+        plistlib.dump(config, handle, sort_keys=False)
+    return {"smbios": profile.smbios, "boot_args": nvram["boot-args"],
+            "ssdt": installed_ssdt, "amd_patches": patches_applied}
 
 def resolve_kext_asset(kext: dict, opener=None) -> str:
     """URL d'asset RELEASE du tag épinglé, via l'API GitHub officielle."""
@@ -1917,9 +2342,46 @@ def make_gpu_injector(dest_dir: Path, profile_id: str = "celeron-1000m",
     return bundle
 
 
+def make_mce_disabler(dest_dir: Path, log=print) -> Path:
+    """AppleMCEReporterDisabler.kext codeless (CPU AMD) : personalities
+    IOService qui prennent la categorie de matching de
+    AppleIntelMCEReporter, sans code."""
+    import plistlib
+    bundle = dest_dir / "AppleMCEReporterDisabler.kext"
+    contents = bundle / "Contents"
+    contents.mkdir(parents=True, exist_ok=True)
+    def personality(category):
+        return {"CFBundleIdentifier": "com.apple.driver.AppleIntelMCEReporter",
+                "IOClass": "IOService", "IOMatchCategory": category,
+                "IOProbeScore": 5000, "IOProviderClass": "IOResources",
+                "IOResourceMatch": "IOKit"}
+    info = {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleIdentifier": "org.xlnc.disabler.MCEReporter",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": "AppleMCEReporterDisabler",
+        "CFBundlePackageType": "KEXT",
+        "CFBundleShortVersionString": "1.2", "CFBundleVersion": "1.2",
+        "IOKitPersonalities": {
+            "DisableMCEInterruptController":
+                personality("AppleIntelMCEInterruptController"),
+            "DisableMCEReporter": personality("AppleIntelMCEReporter"),
+        },
+        "OSBundleRequired": "Root",
+    }
+    with (contents / "Info.plist").open("wb") as handle:
+        plistlib.dump(info, handle, sort_keys=False)
+    log("Injecteur créé : AppleMCEReporterDisabler.kext (codeless, CPU AMD)")
+    return bundle
+
+
 def install_injector(esp: Path, profile_id: str = "celeron-1000m",
                      log=print) -> Path:
     kexts_dir = esp / "EFI" / "OC" / "Kexts"
+    if profile_id == "apple-mce-disabler":
+        bundle = make_mce_disabler(kexts_dir, log)
+        add_kext_to_config(esp, bundle.name, min_kernel="19.0.0")
+        return bundle
     bundle = make_gpu_injector(kexts_dir, profile_id, log)
     add_kext_to_config(esp, bundle.name)
     return bundle
@@ -2166,9 +2628,15 @@ def run_gui(catalog: dict) -> int:
             label(kext_list, "• aucun Acidanthera (Golden Gate : packs hao)",
                   size=9, color=MUTED, wraplength=300).pack(anchor="w")
             return
+        for line in decide_config(hw, current_macos()).lines():
+            label(kext_list, line, size=9, color=ACCENT,
+                  wraplength=300).pack(anchor="w")
         for d in decisions:
             label(kext_list, f"• {d.line()}", size=9,
+                  color=AMBER if d.warning else TEXT,
                   wraplength=300).pack(anchor="w")
+            if d.warning:
+                continue
             var = tk.BooleanVar(value=False)
             disabled_vars[d.name] = var
             check(kext_list, f"  avancé : désactiver {d.name}",
@@ -2385,7 +2853,7 @@ def run_gui(catalog: dict) -> int:
 
     refresh()
     log("Prêt. La cible ci-dessus a été décidée automatiquement ; "
-        "ajuste les options si besoin, puis lance.")
+        "ajusté les options si besoin, puis lance.")
     root.after(120, poll_events)
     root.mainloop()
     return 0
@@ -2529,7 +2997,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{entry['model']:<16} {entry['status']:<9} {entry['name']}")
         return 0
 
-    # Sans action explicite : interface graphique (les defauts kexts
+    # Sans action explicite : interface graphique (les défauts kexts
     # automatiques ne doivent pas forcer le mode terminal).
     if not argv:
         return run_gui(catalog)
@@ -2555,6 +3023,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Kext décidé automatiquement : {d.line()}")
         if macos["id"].startswith("27"):
             print("Kexts : aucun Acidanthera (Golden Gate = packs hao).")
+        for line in decide_config(hw, macos).lines():
+            print(line)
     else:
         print("Kexts : désactivés (--no-kexts).")
     if proposal.justification:
