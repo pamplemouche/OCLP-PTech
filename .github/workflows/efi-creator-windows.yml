@@ -2,7 +2,7 @@ name: Golden Gate — PTech EFI Creator (Windows .exe)
 
 # Construit PTech-EFI-Creator.exe sur runner Windows et le publie en
 # artifact avec son sha256. Smoke tests : --help, --list-models,
-# --detect --dry-run (détection CIM du runner, génération exclue).
+# --detect --dry-run et --prepare --dry-run (aucun téléchargement).
 # Aucun binaire Apple dans l'artifact : l'exe télécharge OpenCore,
 # OCLP et hao épinglés chez l'utilisateur, sha256 vérifiés.
 
@@ -52,6 +52,8 @@ jobs:
           if ($LASTEXITCODE -notin 0,2) { throw "--detect --dry-run a échoué" }
           & $exe --model MacBookPro9,2 --dry-run
           if ($LASTEXITCODE -ne 0) { throw "--model MacBookPro9,2 --dry-run a échoué" }
+          & $exe --prepare --dry-run --model MacBookPro9,2 --out "$env:RUNNER_TEMP\PTech-kit"
+          if ($LASTEXITCODE -ne 0) { throw "--prepare --dry-run a échoué" }
 
       - name: Hash de l'exe
         shell: pwsh
