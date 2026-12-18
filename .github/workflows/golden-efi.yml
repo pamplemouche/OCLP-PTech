@@ -109,7 +109,7 @@ jobs:
           else
             echo "Pas de site-packages : build sans --site (à confirmer)"
           fi
-          python3 -I golden/vendor/hao/release/stages/build-efi.py \
+          python3 golden/vendor/hao/release/stages/build-efi.py \
             --source oclp-src \
             --target golden/targets/mbp92.json \
             --opencore "OpenCore-${OPENCORE_VERSION}-RELEASE.zip" \
