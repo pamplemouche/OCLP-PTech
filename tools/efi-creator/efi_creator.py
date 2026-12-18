@@ -2529,8 +2529,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{entry['model']:<16} {entry['status']:<9} {entry['name']}")
         return 0
 
-    if not (args.detect or args.model or args.dry_run or args.prepare or args.out
-            or args.kexts or args.injector):
+    # Sans action explicite : interface graphique (les defauts kexts
+    # automatiques ne doivent pas forcer le mode terminal).
+    if not argv:
         return run_gui(catalog)
 
     try:
