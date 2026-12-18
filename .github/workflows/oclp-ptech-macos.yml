@@ -6,12 +6,12 @@ on:
 permissions: {contents: read}
 jobs:
   build-macos:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with: {python-version: "3.11"}
+        with: {python-version: "3.11", architecture: "x64"}
       - name: Dependencies (wxPython like Dortania)
         run: |
           python -m pip install --upgrade pip pyinstaller wxPython packaging
@@ -31,6 +31,7 @@ jobs:
       - name: Smoke test app bundle
         run: |
           test -x dist/OCLP-PTech.app/Contents/MacOS/OCLP-PTech
+          lipo -archs dist/OCLP-PTech.app/Contents/MacOS/OCLP-PTech | grep -q x86_64
           codesign --verify --deep --strict dist/OCLP-PTech.app || true
           find dist/OCLP-PTech.app -iname "*golden*" | head
       - uses: actions/upload-artifact@v4
