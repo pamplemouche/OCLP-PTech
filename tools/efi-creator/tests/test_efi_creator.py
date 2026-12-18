@@ -1,6 +1,7 @@
 """Tests PTech EFI Creator : mapping, parsing WMI simulé, catalogue, garde-fous."""
 import json
 import sys
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -371,8 +372,9 @@ class TestStubsBuilder(unittest.TestCase):
                         sys.modules.pop(name, None)
 
     def test_environnement_builder_pythonpath(self):
-        env = ec.builder_environment(Path("/tmp/stubs-test"))
-        self.assertTrue(env["PYTHONPATH"].startswith("/tmp/stubs-test"))
+        stubs = Path(tempfile.gettempdir()) / "stubs-test"
+        env = ec.builder_environment(stubs)
+        self.assertEqual(env["PYTHONPATH"].split(os.pathsep)[0], str(stubs))
 
 
 class TestOptionsEfi(unittest.TestCase):
