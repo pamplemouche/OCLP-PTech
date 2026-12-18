@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""PTech EFI Creator — crée l'EFI de base Golden Gate (macOS 27) sous Windows.
+"""PTech EFI Creator — crée l'EFI de base Golden Gate (macOS 27).
+
+Windows (.exe) et Linux (binaire/AppImage) : même code, détection
+hardware native par OS (WMI/PowerShell sous Windows, /proc + sysfs
+PCI/DMI sous Linux, lspci/lsusb/dmidecode en enrichissement optionnel).
 
 Détecte le hardware et DÉCIDE SEUL de la cible : vrai Mac (SMBIOS,
 ex. MacBookPro9,2 sous Boot Camp) = ce modèle ; PC/hackintosh =
@@ -20,7 +24,7 @@ Limites honnêtes :
   expérimental, jamais une promesse.
 - Aucun binaire Apple n'est embarqué ni téléchargé par cet outil.
 
-Usage :
+Usage (Windows .exe, Linux ./PTech-EFI-Creator ou AppImage) :
   PTech-EFI-Creator.exe                 interface graphique
   PTech-EFI-Creator.exe --detect        détection hardware seule
   PTech-EFI-Creator.exe --model MacBookPro9,2 --out D:\\EFI-test
@@ -256,12 +260,18 @@ def ensure_builder_stubs(base: Path | None = None,
         (stubs / f"{module}.py").write_text(MAGIC_STUB, encoding="utf-8")
     (stubs / "PyObjCTools" / "__init__.py").write_text(MAGIC_STUB, encoding="utf-8")
     (stubs / "PyObjCTools" / "Conversion.py").write_text(MAGIC_STUB, encoding="utf-8")
-    (stubs / "curses").mkdir(exist_ok=True)
-    (stubs / "curses" / "__init__.py").write_text(MAGIC_STUB, encoding="utf-8")
-    (stubs / "curses" / "ascii.py").write_text(
-        "def isdigit(c):\n    return str(c).isdigit()\n"
-        "def isalpha(c):\n    return str(c).isalpha()\n"
-        "def isalnum(c):\n    return str(c).isalnum()\n", encoding="utf-8")
+    # curses : absent de Python Windows (bug terrain v0.3.0), présent
+    # sous Linux. Stub seulement si le vrai module est absent, sinon
+    # on retire un éventuel stub périmé qui lui ferait de l'ombre.
+    if importlib.util.find_spec("curses") is None:
+        (stubs / "curses").mkdir(exist_ok=True)
+        (stubs / "curses" / "__init__.py").write_text(MAGIC_STUB, encoding="utf-8")
+        (stubs / "curses" / "ascii.py").write_text(
+            "def isdigit(c):\n    return str(c).isdigit()\n"
+            "def isalpha(c):\n    return str(c).isalpha()\n"
+            "def isalnum(c):\n    return str(c).isalnum()\n", encoding="utf-8")
+    elif (stubs / "curses").is_dir():
+        shutil.rmtree(stubs / "curses", ignore_errors=True)
     if force_packaging or importlib.util.find_spec("packaging") is None:
         package = stubs / "packaging"
         package.mkdir(exist_ok=True)
@@ -441,13 +451,229 @@ def parse_wmi_json(text: str) -> Hardware:
     )
 
 
+# ------------------------------------------------------- détection Linux
+#
+# Aucune dépendance : /proc/cpuinfo + /proc/meminfo + DMI sysfs
+# (/sys/class/dmi/id) + PCI sysfs (/sys/bus/pci/devices, vendor/device/
+# class) + /proc/bus/input/devices. lspci/lsusb/dmidecode, s'ils sont
+# installés, enrichissent le rapport brut mais ne sont jamais requis
+# (le PC Celeron 1000M de Noam peut tourner une distro minimale).
+# Les périphériques PCI sont renommés en libellés canoniques que les
+# tables de décision connaissent déjà (mêmes noms que WMI) : c'est
+# l'ID PCI qui décide, pas le nom marketing de la distro.
+
+# iGPU Intel par device-id -> libellé canonique (familles GPU_FAMILIES).
+LINUX_INTEL_IGPU = {
+    0x0102: "Intel(R) HD Graphics 2000", 0x0112: "Intel(R) HD Graphics 3000",
+    0x0122: "Intel(R) HD Graphics 3000", 0x0106: "Intel(R) HD Graphics 2000",
+    0x0116: "Intel(R) HD Graphics 3000", 0x0126: "Intel(R) HD Graphics 3000",
+    # Ivy Bridge GT1 : HD 2500 desktop / HD sans numéro mobile
+    # (Celeron 1000M = 0x0156, injecteur codeless déjà géré).
+    0x0152: "Intel(R) HD Graphics", 0x0156: "Intel(R) HD Graphics",
+    0x015A: "Intel(R) HD Graphics",
+    0x0162: "Intel(R) HD Graphics 4000", 0x0166: "Intel(R) HD Graphics 4000",
+    0x016A: "Intel(R) HD Graphics 4000",
+    0x0412: "Intel(R) HD Graphics 4600", 0x0416: "Intel(R) HD Graphics 4600",
+    0x0402: "Intel(R) HD Graphics 4200", 0x0406: "Intel(R) HD Graphics 4200",
+    0x0A16: "Intel(R) HD Graphics 4400", 0x0A26: "Intel(R) Iris Graphics 5100",
+    0x0D26: "Intel(R) Iris Pro Graphics 5200",
+    0x1616: "Intel(R) HD Graphics 5500", 0x161E: "Intel(R) HD Graphics 5300",
+    0x1626: "Intel(R) Iris Graphics 6100", 0x162B: "Intel(R) Iris Pro Graphics 6200",
+    0x1912: "Intel(R) HD Graphics 530", 0x1916: "Intel(R) HD Graphics 520",
+    0x1926: "Intel(R) Iris Graphics 540", 0x1927: "Intel(R) Iris Graphics 550",
+    0x5912: "Intel(R) HD Graphics 630", 0x5916: "Intel(R) HD Graphics 620",
+    0x5926: "Intel(R) Iris Plus Graphics 640",
+    0x3E92: "Intel(R) UHD Graphics 630", 0x3E9B: "Intel(R) UHD Graphics 630",
+    0x3EA5: "Intel(R) Iris Plus Graphics 655",
+    0x9BC5: "Intel(R) UHD Graphics 630", 0x9BC8: "Intel(R) UHD Graphics 630",
+    0xA7A0: "Intel(R) Iris Xe Graphics", 0x46A6: "Intel(R) Iris Xe Graphics",
+}
+PCI_VENDORS = {0x8086: "Intel", 0x10EC: "Realtek", 0x168C: "Atheros",
+               0x14E4: "Broadcom", 0x10DE: "NVIDIA", 0x1002: "AMD",
+               0x1B21: "ASMedia", 0x1969: "Atheros"}
+
+
+def _pci_canonical(vendor: int, device: int, pci_class: int) -> str | None:
+    """Libellé canonique d'un périphérique PCI, ou None si hors sujet.
+
+    Classes PCI : 0x03xxxx affichage, 0x02xxxx réseau (0200 Ethernet,
+    0280 sans-fil), 0x0403 audio HD. Les noms produits sont ceux que
+    decide_kexts/gpu_family reconnaissent déjà côté Windows.
+    """
+    base, sub = (pci_class >> 16) & 0xFF, (pci_class >> 8) & 0xFF
+    tag = f"({vendor:04x}:{device:04x})"
+    if base == 0x03:  # affichage
+        if vendor == 0x8086 and device in LINUX_INTEL_IGPU:
+            return f"{LINUX_INTEL_IGPU[device]} {tag}"
+        name = PCI_VENDORS.get(vendor, f"PCI {vendor:04x}")
+        return f"{name} VGA compatible controller {tag}"
+    if base == 0x02:  # réseau
+        wireless = sub == 0x80
+        if vendor == 0x8086:
+            return (f"Intel Wireless {tag}" if wireless
+                    else f"Intel Ethernet Connection {tag}")
+        if vendor == 0x10EC:
+            if wireless:
+                return f"Realtek Wireless {tag}"
+            model = "RTL8125 2.5GbE" if device in (0x8125, 0x3000) \
+                else "RTL8111/8168"
+            return f"Realtek {model} Gigabit Ethernet {tag}"
+        if vendor in (0x168C, 0x1969):
+            return (f"Atheros Wireless {tag}" if wireless
+                    else f"Atheros Ethernet {tag}")
+        if vendor == 0x14E4:
+            return (f"Broadcom 802.11 Wireless {tag}" if wireless
+                    else f"Broadcom Gigabit Ethernet {tag}")
+        name = PCI_VENDORS.get(vendor, f"PCI {vendor:04x}")
+        return f"{name} {'Wireless' if wireless else 'Ethernet'} {tag}"
+    if base == 0x04 and sub == 0x03:  # audio HD
+        name = PCI_VENDORS.get(vendor, f"PCI {vendor:04x}")
+        return f"{name} High Definition Audio {tag}"
+    return None
+
+
+def parse_linux_hardware(cpuinfo: str, meminfo: str, dmi: dict,
+                         pci_devices: list[dict],
+                         input_devices_text: str = "") -> Hardware:
+    """Parse les sources Linux (testable hors machine réelle).
+
+    dmi : {product_name, sys_vendor, board_vendor, board_name,
+    chassis_type, ...} lus dans /sys/class/dmi/id.
+    pci_devices : [{vendor, device, class}] entiers, depuis sysfs.
+    """
+    cpu, cores_seen, processors = "", set(), 0
+    physical = core = None
+    for line in (cpuinfo or "").splitlines():
+        key, _, value = line.partition(":")
+        key, value = key.strip().lower(), value.strip()
+        if key == "model name" and not cpu:
+            cpu = value
+        elif key == "processor":
+            processors += 1
+            physical = core = None
+        elif key == "physical id":
+            physical = value
+        elif key == "core id":
+            core = value
+            if physical is not None:
+                cores_seen.add((physical, core))
+    ram_gb = None
+    match = re.search(r"^MemTotal:\s+(\d+)\s*kB", meminfo or "", re.M)
+    if match:
+        ram_gb = int(match.group(1)) * 1024 / (1024 ** 3)
+
+    gpus, audio, network = [], [], []
+    for dev in pci_devices or []:
+        label = _pci_canonical(dev["vendor"], dev["device"], dev["class"])
+        if not label:
+            continue
+        base, sub = (dev["class"] >> 16) & 0xFF, (dev["class"] >> 8) & 0xFF
+        if base == 0x03:
+            gpus.append(label)
+        elif base == 0x02:
+            network.append(label)
+        elif base == 0x04 and sub == 0x03:
+            audio.append(label)
+
+    inputs = []
+    for block in re.split(r"\n\s*\n", input_devices_text or ""):
+        name = re.search(r'^N: Name="([^"]+)"', block, re.M)
+        if not name:
+            continue
+        label = name.group(1).strip()
+        if re.search(r"ps/2|isa0060|i8042", block, re.I) \
+                and "ps/2" not in label.lower():
+            label += " (PS/2)"
+        if re.search(r"keyboard|mouse|touchpad|trackpoint", label, re.I):
+            inputs.append(label)
+
+    product = (dmi.get("product_name") or "").strip()
+    smbios = product if MAC_MODEL_RE.match(product) else product
+    board = " ".join(p for p in ((dmi.get("board_vendor") or "").strip(),
+                                 (dmi.get("board_name") or "").strip()) if p)
+    chassis = dmi.get("chassis_type")
+    return Hardware(
+        available=True,
+        smbios_model=smbios,
+        manufacturer=(dmi.get("sys_vendor") or "").strip(),
+        cpu=cpu,
+        gpus=gpus,
+        motherboard=board,
+        ram_gb=ram_gb,
+        cpu_cores=len(cores_seen) or processors or None,
+        audio_devices=audio,
+        network_devices=network,
+        # Type châssis SMBIOS : mêmes numéros que WMI ChassisTypes.
+        chassis_types=[int(chassis)] if str(chassis or "").strip().isdigit()
+                      else None,
+        input_devices=inputs,
+        raw={"source": "linux /proc + sysfs", "dmi": dmi,
+             "pci": [f"{d['vendor']:04x}:{d['device']:04x} "
+                     f"class {d['class']:06x}" for d in pci_devices or []]},
+    )
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def detect_hardware_linux() -> Hardware:
+    dmi_dir = Path("/sys/class/dmi/id")
+    dmi = {name: _read_text(dmi_dir / name).strip()
+           for name in ("product_name", "product_version", "sys_vendor",
+                        "board_vendor", "board_name", "chassis_type",
+                        "bios_vendor", "bios_version")}
+    pci = []
+    for dev_dir in sorted(Path("/sys/bus/pci/devices").glob("*")):
+        try:
+            pci.append({
+                "vendor": int(_read_text(dev_dir / "vendor").strip(), 16),
+                "device": int(_read_text(dev_dir / "device").strip(), 16),
+                "class": int(_read_text(dev_dir / "class").strip(), 16),
+            })
+        except (ValueError, OSError):
+            continue
+    hw = parse_linux_hardware(
+        _read_text(Path("/proc/cpuinfo")),
+        _read_text(Path("/proc/meminfo")),
+        dmi, pci, _read_text(Path("/proc/bus/input/devices")))
+    # Enrichissement optionnel, jamais requis : noms marketing lspci,
+    # USB (lsusb), DMI complet (dmidecode, souvent root) dans le brut.
+    for tool, args in (("lspci", ["-nn"]), ("lsusb", []),
+                       ("dmidecode", ["-t", "system", "-t", "baseboard",
+                                      "-t", "chassis"])):
+        exe = shutil.which(tool)
+        if not exe:
+            continue
+        try:
+            proc = subprocess.run([exe, *args], capture_output=True,
+                                  text=True, timeout=15)
+            if proc.stdout.strip():
+                hw.raw[tool] = proc.stdout.strip()[:8000]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if not hw.cpu and not hw.gpus:
+        return Hardware(available=False,
+                        reason="Linux : /proc/cpuinfo et PCI sysfs illisibles, "
+                               "décision automatique impossible "
+                               "(override --model).")
+    return hw
+
+
 def detect_hardware() -> Hardware:
-    if platform.system() != "Windows":
+    system = platform.system()
+    if system == "Linux":
+        return detect_hardware_linux()
+    if system != "Windows":
         return Hardware(
             available=False,
-            reason=f"système {platform.system()} : la détection automatique "
-                   "est prévue sous Windows (Boot Camp) : sans hardware détecté, "
-                   "la décision automatique est impossible (override --model).",
+            reason=f"système {system} : la détection automatique est prévue "
+                   "sous Windows (Boot Camp) et Linux (/proc + sysfs) : "
+                   "sans hardware détecté, la décision automatique est "
+                   "impossible (override --model).",
         )
     try:
         proc = subprocess.run(
@@ -733,8 +959,13 @@ def target_json_for(entry: dict) -> dict:
 # -------------------------------------------------------------- génération
 
 def cache_dir() -> Path:
-    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
-    path = Path(base) / "PTech-EFI-Creator" / "cache"
+    if platform.system() == "Windows":
+        base = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir())
+        path = base / "PTech-EFI-Creator" / "cache"
+    else:  # Linux : XDG, ~/.cache par défaut
+        base = Path(os.environ.get("XDG_CACHE_HOME")
+                    or Path.home() / ".cache")
+        path = base / "ptech-efi-creator"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -1825,7 +2056,7 @@ KEXT_CATALOG = [
 ]
 KEXT_NOTES = [
     "USB : USBToolBox + UTBDefault installés pour démarrer, mais le "
-    "mapping des ports (UTBMap via l'outil USBToolBox sous Windows, "
+    "mapping des ports (UTBMap via USBToolBox sous Windows ou USBMap sous Linux, "
     "limite 15 ports) reste à faire sur la machine réelle ; "
     "USBInjectAll est obsolète, non téléchargé.",
     "Golden Gate 27 : les kexts viennent des packs hao/OCLP de "
@@ -2112,7 +2343,7 @@ def decide_kexts(hw: Hardware, entry: dict,
                       "UTBMap maison requis ensuite (15 ports max)")
     warn("Mapping USB requis",
          "UTBDefault est temporaire : mapper les ports avec l'outil "
-         "USBToolBox sous Windows puis remplacer par UTBMap.kext, "
+         "USBToolBox (Windows) ou USBMap (Linux) puis remplacer par UTBMap.kext, "
          "sinon ports USB 3/Bluetooth interne aleatoires")
     if vendor != "amd":
         add("CPUFriend", f"CPU Intel ({cpu_label}) -> CPUFriend")
@@ -3105,8 +3336,14 @@ def run_gui(catalog: dict) -> int:
     TEXT, MUTED, ACCENT = "#eef3f8", "#93a3b5", "#5b8cff"
     ACCENT2 = "#8b5cf6"
     GREEN, AMBER, RED = "#34d399", "#fbbf24", "#f87171"
-    FONT = "Segoe UI"
+    FONT = "Segoe UI" if platform.system() == "Windows" else "DejaVu Sans"
 
+    if platform.system() == "Linux" and not (
+            os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        print("ERREUR : pas d'affichage graphique (DISPLAY absent). "
+              "Utilise la CLI, ex. PTech-EFI-Creator --detect, "
+              "ou lance depuis ta session graphique.", file=sys.stderr)
+        return 2
     root = tk.Tk()
     root.title(f"{APP_NAME} {VERSION}")
     root.geometry("1060x820")

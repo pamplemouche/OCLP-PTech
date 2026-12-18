@@ -135,10 +135,11 @@ class TestGardeFous(unittest.TestCase):
             ok.write_bytes(b"x")
             ec.check_no_apple_boot_efi(esp)  # ne lève pas
 
-    def test_detection_hors_windows(self):
-        if sys.platform.startswith("win"):
-            self.skipTest("sous Windows la détection est réelle")
-        detected = ec.detect_hardware()
+    def test_detection_hors_windows_linux(self):
+        # Windows (WMI) et Linux (/proc + sysfs) détectent ; macOS non.
+        import unittest.mock as mock
+        with mock.patch.object(ec.platform, "system", return_value="Darwin"):
+            detected = ec.detect_hardware()
         self.assertFalse(detected.available)
         self.assertIn("décision automatique est impossible", detected.reason)
 
@@ -1146,3 +1147,88 @@ class TestCompletHackintosh(unittest.TestCase):
             bundle = ec.make_cpufriend_data(Path(tmp), log=lambda *a: None)
             self.assertTrue((bundle / "Contents" / "Info.plist").is_file())
             self.assertFalse((bundle / "Contents" / "MacOS").exists())
+
+
+class TestDetectionLinux(unittest.TestCase):
+    """Portable Celeron 1000M de Noam, sources Linux simulées."""
+
+    CPUINFO = "\n\n".join(
+        f"processor\t: {i}\nmodel name\t: Intel(R) Celeron(R) CPU 1000M "
+        f"@ 1.80GHz\nphysical id\t: 0\ncore id\t\t: {i}"
+        for i in range(2))
+    MEMINFO = "MemTotal:        8145628 kB\nMemFree:         1024000 kB\n"
+    DMI = {"product_name": "Aspire E1-531", "sys_vendor": "Acer",
+           "board_vendor": "Acer", "board_name": "EA50_HC_CR",
+           "chassis_type": "10"}
+    PCI = [
+        {"vendor": 0x8086, "device": 0x0156, "class": 0x030000},  # HD Celeron
+        {"vendor": 0x8086, "device": 0x1E20, "class": 0x040300},  # audio HD
+        {"vendor": 0x10EC, "device": 0x8168, "class": 0x020000},  # RTL8111
+        {"vendor": 0x8086, "device": 0x0887, "class": 0x028000},  # Centrino
+        {"vendor": 0x8086, "device": 0x1E3A, "class": 0x078000},  # MEI, ignoré
+    ]
+    INPUTS = (
+        'I: Bus=0011 Vendor=0001 Product=0001\n'
+        'N: Name="AT Translated Set 2 keyboard"\n'
+        'P: Phys=isa0060/serio0/input0\nH: Handlers=sysrq kbd event3\n\n'
+        'I: Bus=0011 Vendor=0002 Product=0007\n'
+        'N: Name="SynPS/2 Synaptics TouchPad"\n'
+        'P: Phys=isa0060/serio1/input0\nH: Handlers=mouse0 event5\n')
+
+    def parsed(self):
+        return ec.parse_linux_hardware(self.CPUINFO, self.MEMINFO,
+                                       self.DMI, self.PCI, self.INPUTS)
+
+    def test_celeron_1000m_detecte(self):
+        hw = self.parsed()
+        self.assertTrue(hw.available)
+        self.assertIn("Celeron(R) CPU 1000M", hw.cpu)
+        self.assertEqual(hw.cpu_cores, 2)
+        self.assertAlmostEqual(hw.ram_gb, 7.77, places=1)
+        self.assertEqual(ec.cpu_generation(hw.cpu), "ivy-bridge")
+        self.assertEqual(ec.gpu_family(hw.gpus)[0], "intel-hd-ivy")
+        self.assertTrue(ec._is_laptop(hw))
+        self.assertIsNotNone(ec._ps2_input(hw))
+
+    def test_cible_et_kexts_celeron(self):
+        hw = self.parsed()
+        proposal = ec.decide_target(hw, CATALOG)
+        self.assertEqual(proposal.entry["model"], "MacBookPro9,2")
+        self.assertIn("injecteur", proposal.warning)
+        names = [d.name for d in ec.decide_kexts(hw, ec.find_macos("15.7"))]
+        for expected in ("Lilu", "WhateverGreen", "AppleALC",
+                         "RealtekRTL8111", "itlwm",
+                         "IntelBluetoothFirmware", "BrightnessKeys",
+                         "PTechIntelHDInjector"):
+            self.assertIn(expected, names)
+        self.assertNotIn("IntelMausi", names)  # Ethernet Realtek, pas Intel
+        drivers = [d.name for d in ec.decide_drivers(
+            hw, ec.find_macos("15.7"))]
+        self.assertIn("Ps2KeyboardDxe.efi", drivers)
+        self.assertIn("HfsPlusLegacy.efi", drivers)
+
+    def test_hd4000_et_mac_linux(self):
+        hw = ec.parse_linux_hardware(
+            "processor : 0\nmodel name : Intel(R) Core(TM) i5-3210M CPU\n"
+            "physical id : 0\ncore id : 0\n",
+            self.MEMINFO,
+            {"product_name": "MacBookPro9,2", "sys_vendor": "Apple Inc.",
+             "chassis_type": "10"},
+            [{"vendor": 0x8086, "device": 0x0166, "class": 0x030000}])
+        self.assertTrue(hw.is_mac)
+        self.assertEqual(ec.gpu_family(hw.gpus)[0], "intel-ivb")
+        self.assertEqual(ec.decide_target(hw, CATALOG).kind, "exact")
+
+    def test_pci_inconnu_pas_invente(self):
+        self.assertIsNone(ec._pci_canonical(0x8086, 0x1E3A, 0x078000))
+        label = ec._pci_canonical(0x8086, 0x9999, 0x030000)
+        self.assertEqual(ec.gpu_family([label]), (None, ""))
+
+    def test_cache_xdg_linux(self):
+        import unittest.mock as mock
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(ec.platform, "system",
+                                  return_value="Linux"), \
+                mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+            self.assertEqual(ec.cache_dir(),
+                             Path(tmp) / "ptech-efi-creator")

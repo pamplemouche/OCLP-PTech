@@ -1,9 +1,10 @@
 # PTech EFI Creator
 
-Crée l'**EFI de base Golden Gate** (macOS 27) depuis Windows, en
-fonction du hardware détecté, et **prépare l'installation complète**
-en kit prêt à finir sur Mac. Un seul fichier :
-`PTech-EFI-Creator.exe`, sans installation.
+Crée l'**EFI de base Golden Gate** (macOS 27) depuis Windows **ou
+Linux**, en fonction du hardware détecté, et **prépare
+l'installation complète** en kit prêt à finir sur Mac. Un seul
+fichier, sans installation : `PTech-EFI-Creator.exe` sous Windows,
+`PTech-EFI-Creator` ou `PTech-EFI-Creator-x86_64.AppImage` sous Linux.
 
 ## Usage
 
@@ -268,3 +269,36 @@ Intel natif), 27.2.1 Golden Gate (expérimental, route hao).
   drivers/kexts/SSDT référencés présents, Lilu premier, SMBIOS),
   rapport « prêt à booter / points à vérifier » dans le journal et
   `verification.txt`.
+
+## Version Linux
+
+Même app, même décision automatique, détection native Linux sans
+dépendance et sans root : `/proc/cpuinfo` + `/proc/meminfo`, DMI
+sysfs (`/sys/class/dmi/id`, modèle, carte mère, type de châssis),
+PCI sysfs (`/sys/bus/pci/devices` : GPU/audio/réseau renommés en
+libellés canoniques d'après les IDs PCI), entrées clavier/touchpad
+PS/2 via `/proc/bus/input/devices`. `lspci`, `lsusb` et `dmidecode`,
+s'ils sont installés, enrichissent le rapport brut mais ne sont
+jamais requis. Cache dans `~/.cache/ptech-efi-creator`
+(`XDG_CACHE_HOME` respecté).
+
+Exemple, le portable Celeron 1000M (Ivy Bridge, Intel HD 0x0156,
+8 Go) : détecté comme portable, cible MacBookPro9,2 décidée,
+injecteur GPU codeless ajouté, kexts/drivers/ACPI assortis
+(AppleALC, Realtek ou Intel selon la carte réelle, AirportItlwm/itlwm
+si Wi-Fi Intel, Ps2KeyboardDxe, HfsPlusLegacy, SSDT-PNLF…). Rappel
+honnête : l'injecteur n'est pas un driver, pas de Metal sur ce GPU,
+cible réaliste Ventura/Sequoia via OCLP.
+
+- **Lancer** : `./PTech-EFI-Creator` (GUI, session graphique requise)
+  ou `./PTech-EFI-Creator-x86_64.AppImage` ; CLI identique à Windows
+  (`--detect`, `--macos 15.7`, `--out ~/PTech-EFI`, `--prepare`…).
+  Sans affichage (SSH, TTY), la GUI refuse proprement et renvoie
+  vers la CLI.
+- **Depuis les sources** : `python3 efi_creator.py --detect`
+  (stdlib seule ; GUI = `python3-tk` sous Debian/Ubuntu).
+- **Construire** : `python3 build_linux.py [--appimage]`
+  (PyInstaller ; AppImage si `appimagetool` est dans le PATH).
+  Workflow `.github/workflows/efi-creator-linux.yml` : build ubuntu,
+  tests, smoke `--detect` réel sur le runner, génération EFI
+  complète, artifact binaire + AppImage + sha256.
