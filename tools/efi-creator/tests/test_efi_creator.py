@@ -803,3 +803,60 @@ class TestKextsConfigAmdIntel(unittest.TestCase):
             self.assertTrue((bundle / "Contents" / "Info.plist").is_file())
             self.assertFalse((bundle / "Contents" / "MacOS").exists())
 
+
+
+class TestSelectionAssetKext(unittest.TestCase):
+    """Motif exact par kext/macOS : jamais le zip source (bug itlwm)."""
+
+    def _opener(self, names):
+        payload = json.dumps({"assets": [
+            {"name": n, "browser_download_url": f"https://x/{n}"}
+            for n in names]}).encode()
+        class Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return payload
+        return lambda request: Resp()
+
+    def _kext(self, name):
+        return next(k for k in ec.KEXT_CATALOG if k["name"] == name)
+
+    ITLWM_ASSETS = [
+        "itlwm-v2.3.0.zip",
+        "AirportItlwm_v2.3.0_stable_Ventura.kext.zip",
+        "AirportItlwm_v2.3.0_stable_Sonoma14.0.kext.zip",
+        "AirportItlwm_v2.3.0_stable_Sonoma14.4.kext.zip",
+        "itlwm_v2.3.0_stable.kext.zip",
+    ]
+
+    def test_itlwm_asset_stable_pas_source(self):
+        url = ec.resolve_kext_asset(
+            self._kext("itlwm"), macos=ec.find_macos("15.7"),
+            opener=self._opener(self.ITLWM_ASSETS))
+        self.assertTrue(url.endswith("itlwm_v2.3.0_stable.kext.zip"))
+
+    def test_airportitlwm_selon_macos(self):
+        for version, suffix in (("13.7", "Ventura"), ("14.8", "Sonoma14.4")):
+            url = ec.resolve_kext_asset(
+                self._kext("AirportItlwm"), macos=ec.find_macos(version),
+                opener=self._opener(self.ITLWM_ASSETS))
+            self.assertIn(suffix, url)
+
+    def test_acidanthera_release_pas_debug(self):
+        url = ec.resolve_kext_asset(
+            self._kext("Lilu"), opener=self._opener(
+                ["Lilu-1.7.2-DEBUG.zip", "Lilu-1.7.2-RELEASE.zip"]))
+        self.assertTrue(url.endswith("Lilu-1.7.2-RELEASE.zip"))
+
+    def test_smcamdprocessor_release(self):
+        url = ec.resolve_kext_asset(
+            self._kext("SMCAMDProcessor"), opener=self._opener(
+                ["SMCAMDProcessor-0.7.2f1-DEBUG.zip",
+                 "SMCAMDProcessor-0.7.2f1-RELEASE.zip"]))
+        self.assertIn("RELEASE", url)
+
+    def test_aucun_motif_erreur_explicite(self):
+        with self.assertRaises(RuntimeError):
+            ec.resolve_kext_asset(
+                self._kext("itlwm"), macos=ec.find_macos("15.7"),
+                opener=self._opener(["itlwm-v2.3.0.zip"]))

@@ -44,6 +44,7 @@ Usage :
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -53,13 +54,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 APP_NAME = "PTech EFI Creator"
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 
 # Pièces épinglées (mêmes pins que golden/ du repo OCLP-PTech).
 OPENCORE_VERSION = "1.0.8"
@@ -1606,51 +1608,67 @@ def _download_unverified(url: str, dest: Path, log=print) -> Path:
 
 KEXT_CATALOG = [
     {"name": "Lilu", "repo": "acidanthera/Lilu", "version": "1.7.2",
+     "asset_pattern": "Lilu-*-RELEASE.zip",
      "role": "framework de patching (premier, toujours)",
      "min_kernel": "8.0.0", "max_kernel": ""},
     {"name": "VirtualSMC", "repo": "acidanthera/VirtualSMC",
+     "asset_pattern": "VirtualSMC-*-RELEASE.zip",
      "version": "1.3.8", "role": "émulation SMC",
      "min_kernel": "8.0.0", "max_kernel": ""},
     {"name": "WhateverGreen", "repo": "acidanthera/WhateverGreen",
+     "asset_pattern": "WhateverGreen-*-RELEASE.zip",
      "version": "1.7.1", "role": "patches GPU Intel/AMD/NVIDIA",
      "min_kernel": "10.0.0", "max_kernel": ""},
     {"name": "AppleALC", "repo": "acidanthera/AppleALC",
+     "asset_pattern": "AppleALC-*-RELEASE.zip",
      "version": "1.9.8", "role": "audio HD (codec layout via alcid)",
      "min_kernel": "8.0.0", "max_kernel": "24.99.99",
      "note": "Tahoe a retiré AppleHDA : AppleALC limité à Sequoia et "
              "avant, audio Tahoe = autre route."},
     {"name": "IntelMausi", "repo": "acidanthera/IntelMausi",
+     "asset_pattern": "IntelMausi-*-RELEASE.zip",
      "version": "1.0.8", "role": "Ethernet Intel",
      "min_kernel": "13.0.0", "max_kernel": ""},
     {"name": "AirportItlwm", "repo": "OpenIntelWireless/itlwm",
+     "asset_patterns_by_macos": {
+         "13": "AirportItlwm_v2.3.0_stable_Ventura.kext.zip",
+         "14": "AirportItlwm_v2.3.0_stable_Sonoma14.4.kext.zip"},
      "version": "v2.3.0", "role": "Wi-Fi Intel natif (build par macOS)",
      "min_kernel": "19.0.0", "max_kernel": "23.99.99",
      "note": "Builds officiels arrêtés à Sonoma ; Sequoia/Tahoe = "
              "itlwm + HeliPort ou fork expérimental."},
     {"name": "itlwm", "repo": "OpenIntelWireless/itlwm",
+     "asset_pattern": "itlwm_v2.3.0_stable.kext.zip",
      "version": "v2.3.0", "role": "Wi-Fi Intel via HeliPort",
      "min_kernel": "19.0.0", "max_kernel": "25.99.99"},
     {"name": "RestrictEvents", "repo": "acidanthera/RestrictEvents",
+     "asset_pattern": "RestrictEvents-*-RELEASE.zip",
      "version": "1.1.6", "role": "CPU AMD / SMBIOS MacPro7,1, sbvmm",
      "min_kernel": "18.0.0", "max_kernel": ""},
     {"name": "AMDRyzenCPUPowerManagement",
+     "asset_pattern": ["*SMCAMDProcessor*RELEASE*.zip", "*SMCAMDProcessor*.zip"],
      "repo": "trulyspinach/SMCAMDProcessor", "version": "0.7.2f1",
      "role": "power management CPU AMD Ryzen",
      "min_kernel": "18.0.0", "max_kernel": ""},
     {"name": "SMCAMDProcessor",
+     "asset_pattern": ["*SMCAMDProcessor*RELEASE*.zip", "*SMCAMDProcessor*.zip"],
      "repo": "trulyspinach/SMCAMDProcessor", "version": "0.7.2f1",
      "role": "capteurs CPU AMD (plugin VirtualSMC, après AMDRyzenCPUPowerManagement)",
      "min_kernel": "18.0.0", "max_kernel": ""},
     {"name": "RealtekRTL8111", "repo": "Mieze/RTL8111_driver_for_OS_X",
+     "asset_pattern": "*RealtekRTL8111*.zip",
      "version": "v3.0.0", "role": "Ethernet Realtek RTL8111/8168",
      "min_kernel": "18.0.0", "max_kernel": ""},
     {"name": "LucyRTL8125Ethernet", "repo": "Mieze/LucyRTL8125Ethernet",
+     "asset_pattern": "*LucyRTL8125*.zip",
      "version": "v1.2.4", "role": "Ethernet Realtek RTL8125 2.5GbE",
      "min_kernel": "18.0.0", "max_kernel": ""},
     {"name": "AtherosE2200Ethernet", "repo": "Mieze/AtherosE2200Ethernet",
+     "asset_pattern": "*AtherosE2200*.zip",
      "version": "v2.4.0", "role": "Ethernet Atheros/Killer E220x",
      "min_kernel": "18.0.0", "max_kernel": ""},
     {"name": "AirportBrcmFixup", "repo": "acidanthera/AirportBrcmFixup",
+     "asset_pattern": "AirportBrcmFixup-*-RELEASE.zip",
      "version": "2.2.1", "role": "Wi-Fi Broadcom (fixup, root patch OCLP souvent requis Sonoma+)",
      "min_kernel": "14.0.0", "max_kernel": ""},
 ]
@@ -2175,8 +2193,35 @@ def apply_config_profile(esp: Path, profile: ConfigProfile, hw: Hardware,
     return {"smbios": profile.smbios, "boot_args": nvram["boot-args"],
             "ssdt": installed_ssdt, "amd_patches": patches_applied}
 
-def resolve_kext_asset(kext: dict, opener=None) -> str:
-    """URL d'asset RELEASE du tag épinglé, via l'API GitHub officielle."""
+def _kext_asset_patterns(kext: dict, macos: dict | None) -> list[str]:
+    by_macos = kext.get("asset_patterns_by_macos") or {}
+    if by_macos:
+        if macos is None:
+            raise RuntimeError(
+                f"{kext['name']} : asset dépend de la version macOS, "
+                "version non fournie")
+        major = str(macos.get("id", "")).split(".")[0]
+        pattern = by_macos.get(str(macos.get("id"))) or by_macos.get(major)
+        if not pattern:
+            raise RuntimeError(
+                f"{kext['name']} : aucun asset officiel pour macOS "
+                f"{macos.get('id')} (versions connues : "
+                f"{', '.join(sorted(by_macos))})")
+        return [pattern]
+    pattern = kext.get("asset_pattern")
+    if pattern:
+        return [pattern] if isinstance(pattern, str) else list(pattern)
+    return [f"{kext['name']}-*-RELEASE.zip", f"*{kext['name']}*.zip"]
+
+
+def resolve_kext_asset(kext: dict, macos: dict | None = None,
+                       opener=None) -> str:
+    """URL de l'asset exact du tag épinglé, via l'API GitHub officielle.
+
+    Sélection par motif exact (asset_pattern du catalogue, par version
+    macOS si besoin) : jamais le zip source, jamais un DEBUG, jamais
+    le premier asset venu (bug itlwm-v2.3.0.zip sans kext dedans).
+    """
     api = (f"https://api.github.com/repos/{kext['repo']}/releases/"
            f"tags/{kext['version']}")
     request = urllib.request.Request(
@@ -2186,15 +2231,17 @@ def resolve_kext_asset(kext: dict, opener=None) -> str:
     with open_fn(request) as response:
         release = json.loads(response.read().decode("utf-8"))
     assets = [a for a in release.get("assets", [])
-              if a["name"].endswith(".zip")
-              and "DEBUG" not in a["name"].upper()]
-    preferred = [a for a in assets if "RELEASE" in a["name"].upper()]
-    chosen = (preferred or assets or [None])[0]
-    if chosen is None:
-        raise RuntimeError(
-            f"Aucun asset zip pour {kext['name']} {kext['version']}")
-    return chosen["browser_download_url"]
-
+              if a["name"].lower().endswith(".zip")
+              and "debug" not in a["name"].lower()
+              and "source" not in a["name"].lower()]
+    for pattern in _kext_asset_patterns(kext, macos):
+        for asset in assets:
+            if fnmatch.fnmatch(asset["name"].lower(), pattern.lower()):
+                return asset["browser_download_url"]
+    available = ", ".join(a["name"] for a in assets) or "aucun"
+    raise RuntimeError(
+        f"Aucun asset correspondant au motif pour {kext['name']} "
+        f"{kext['version']} (assets : {available})")
 
 def _find_kext_bundles(root: Path, name: str) -> list[Path]:
     return sorted(p for p in root.rglob(f"{name}.kext") if p.is_dir())
@@ -2249,11 +2296,11 @@ def install_kexts(esp: Path, entry: dict, log=print, wifi: bool = False,
             continue
         kext = decision.kext
         log(f"Kext décidé : {decision.line()}")
-        url = resolve_kext_asset(kext)
-        zip_path = cache / f"{kext['name']}-{kext['version']}.zip"
+        url = resolve_kext_asset(kext, macos=entry)
+        zip_path = cache / Path(urllib.parse.urlparse(url).path).name
         if not zip_path.is_file():
             _download_unverified(url, zip_path, log)
-        extract_dir = cache / f"{kext['name']}-{kext['version']}"
+        extract_dir = cache / zip_path.name.removesuffix(".zip")
         if not extract_dir.is_dir():
             extract_zip(zip_path, extract_dir, log)
         bundles = _find_kext_bundles(extract_dir, kext["name"])
