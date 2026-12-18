@@ -112,6 +112,10 @@ def bootstrap_pin(pin: dict, vendor_dir: Path) -> str:
             )
         git(["fetch", "--quiet", "origin"], cwd=dest)
         action = "fetché"
+    # Le pin peut ne pas être ancêtre d'une branche (hao-runtime
+    # 273ba98 : commit atteignable par SHA mais absent de main).
+    # Fetch explicite du SHA avant checkout, sinon "unable to read tree".
+    git(["fetch", "--quiet", "origin", pin["commit"]], cwd=dest)
     git(["checkout", "--quiet", pin["commit"]], cwd=dest)
     errors = check_pin(pin, vendor_dir)
     if errors:
