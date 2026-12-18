@@ -128,7 +128,7 @@ jobs:
         run: |
           # L'ESP de référence contient EFI/APPLE (Firmware.scap, boot.efi) :
           # jamais redistribués, on les retire avant packaging.
-          rm -rf esp/EFI/APPLE
+          rm -rf esp/EFI/APPLE esp/System
           find esp -type f | sort
 
       - name: Garde-fou — aucun binaire Apple dans l'EFI
