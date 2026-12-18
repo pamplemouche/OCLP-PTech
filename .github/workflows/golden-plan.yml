@@ -6,8 +6,8 @@ name: Golden Gate — plan sec hao (mbp92)
 # même liste de rows/recettes que hao amont au même pin.
 #
 # Commandes hao relevées au pin 63b057b (release/README.md de hao) :
-#   python3.14 -I release/patches.py plan release/sets/golden-gate-26B131.txt \
-#     release/targets/mbp92.json 25G342 \
+#   python3.14 -I release/patches.py plan release/profiles/golden-gate-26B131.json \
+#     release/targets/mbp92.json 26B131/25G342 \
 #     --locks release/inputs/golden/26B131:release/inputs/25G342:release/inputs/common
 #   python3.14 -I release/patches.py check
 # Les scripts hôte hao exigent python3.14 (shebang #!/usr/bin/env python3.14).
@@ -54,19 +54,22 @@ jobs:
       - name: Plan sec hao — cible PTech mbp92
         run: |
           mkdir -p report
+          set -o pipefail
+          set -o pipefail
           cd golden/vendor/hao
           python3.14 -I release/patches.py plan \
-            release/sets/golden-gate-26B131.txt \
-            "$GITHUB_WORKSPACE/golden/targets/mbp92.json" 25G342 \
+            release/profiles/golden-gate-26B131.json \
+            "$GITHUB_WORKSPACE/golden/targets/mbp92.json" 26B131/25G342 \
             --locks release/inputs/golden/26B131:release/inputs/25G342:release/inputs/common \
             2>&1 | tee "$GITHUB_WORKSPACE/report/plan-ptech.txt"
 
       - name: Plan sec hao — cible amont mbp92 (référence de diff)
         run: |
+          set -o pipefail
           cd golden/vendor/hao
           python3.14 -I release/patches.py plan \
-            release/sets/golden-gate-26B131.txt \
-            release/targets/mbp92.json 25G342 \
+            release/profiles/golden-gate-26B131.json \
+            release/targets/mbp92.json 26B131/25G342 \
             --locks release/inputs/golden/26B131:release/inputs/25G342:release/inputs/common \
             2>&1 | tee "$GITHUB_WORKSPACE/report/plan-amont.txt"
           echo "--- Diff PTech vs amont (vide attendu hors chemins) ---"
@@ -75,6 +78,7 @@ jobs:
 
       - name: Vérification des recettes (patches.py check)
         run: |
+          set -o pipefail
           cd golden/vendor/hao
           python3.14 -I release/patches.py check 2>&1 | tee "$GITHUB_WORKSPACE/report/patches-check.txt"
 
