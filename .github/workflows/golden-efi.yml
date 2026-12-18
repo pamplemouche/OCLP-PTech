@@ -62,7 +62,17 @@ jobs:
           python-version: "3.14"
 
       - name: Dépendances Python du builder OCLP
-        run: python3 -m pip install packaging
+        run: |
+          python3 -m pip install packaging
+          # Stubs des modules macOS importés par OCLP (détection hôte,
+          # inutilisée ici : le modèle vient du profil cible externe)
+          mkdir -p stubs/PyObjCTools
+          printf '' > stubs/objc.py
+          printf 'def CFRelease(x): pass\nkCFAllocatorDefault = None\n' > stubs/CoreFoundation.py
+          printf 'class NSBundle:\n    @staticmethod\n    def bundleWithPath_(p): return None\n' > stubs/Foundation.py
+          printf '' > stubs/PyObjCTools/__init__.py
+          printf 'def pythonCollectionFromPropertyList(x): return x\n' > stubs/PyObjCTools/Conversion.py
+          echo "PYTHONPATH=$GITHUB_WORKSPACE/stubs" >> "$GITHUB_ENV"
 
       - name: Bootstrap hao aux pins
         run: python3 golden/bootstrap.py
