@@ -129,3 +129,15 @@ journal et pause propre (état conservé, reprise exacte). Écritures
 limitées au cache `~/PTech-GoldenGate-cache` ; KDK et asset OpenCore
 restent signalés manuels, aucun disque effacé sans confirmation
 explicite de son identifiant.
+
+## Netinst
+
+`netinst.py` + `netinst.command` : orchestrateur recovery Tahoe.
+Cle OpenCore + BaseSystem Tahoe telecharge par l'utilisateur depuis
+Apple (`make-key`, sans formatage), inventaire reel des outils du
+recovery, preflight, telechargements reprenables ou cache pre-rempli
+sous Linux reutilise sans reseau, construction hao (kmutil/asr)
+bloquee honnetement si un outil manque, restauration asr uniquement
+apres confirmation tapee `EFFACER <identifiant>` sur partition
+externe d'une cible prouvee. Etat persistant par etape: sessions
+courtes, relancer reprend. Detail : `docs/netinst.md`.
