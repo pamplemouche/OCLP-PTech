@@ -805,6 +805,26 @@ def apply_efi_options(esp: Path, options: EfiOptions | None = None) -> dict:
             "boot_args": nvram["boot-args"]}
 
 
+def ensure_boot_efi(esp: Path, opencore_zip: Path, log=print) -> None:
+    """Garantit EFI/BOOT/BOOTx64.efi (chemin de secours UEFI).
+
+    Le builder hao ne produit que EFI/OC : sans BOOT, le firmware ne
+    trouve rien a demarrer sur un disque externe. On extrait le
+    BOOTx64.efi de la release OpenCore epinglee.
+    """
+    boot = esp / "EFI" / "BOOT" / "BOOTx64.efi"
+    if boot.is_file():
+        return
+    with zipfile.ZipFile(opencore_zip) as archive:
+        names = [n for n in archive.namelist()
+                 if n.endswith("EFI/BOOT/BOOTx64.efi")]
+        if not names:
+            raise RuntimeError("BOOTx64.efi introuvable dans la release OpenCore")
+        boot.parent.mkdir(parents=True, exist_ok=True)
+        boot.write_bytes(archive.read(names[0]))
+    log("EFI/BOOT/BOOTx64.efi ajoute depuis la release OpenCore")
+
+
 def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
                  proposal: Proposal | None = None,
                  options: EfiOptions | None = None) -> dict:
@@ -877,6 +897,7 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
         raise RuntimeError(
             "build-efi.py a échoué (30 dernières lignes) :\n" + tail
             + f"\nLog complet : {log_path}")
+    ensure_boot_efi(esp, opencore, log)
     removed = strip_apple_binaries(esp)
     if removed:
         log("Binaires Apple retirés de la sortie : " + ", ".join(removed))
