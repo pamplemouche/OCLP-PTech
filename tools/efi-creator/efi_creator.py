@@ -31,6 +31,10 @@ Usage :
                                         + finish-on-mac.command
   PTech-EFI-Creator.exe --prepare --dry-run
                                         plan du kit, sans téléchargement
+  Versions macOS : --macos 13.7|14.8|15.7|26.7|27.2.1,
+  --download-basesystem (macrecovery, depuis Apple), --kexts
+  [--wifi] (Acidanthera épinglés assortis), --injector gpu
+  (injecteur codeless Celeron 1000M), --list-macos
   Options EFI : --verbose, --debug, --hide-verbose,
   --show-picker/--no-picker, --picker-timeout N, --sip NIVEAU,
   --secure-boot-model MODELE, --scan-policy all|internal|external
@@ -53,7 +57,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 APP_NAME = "PTech EFI Creator"
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 
 # Pièces épinglées (mêmes pins que golden/ du repo OCLP-PTech).
 OPENCORE_VERSION = "1.0.8"
@@ -430,6 +434,7 @@ def detect_hardware() -> Hardware:
 # Génération CPU Intel d'après le nom commercial (heuristique affichée
 # comme telle). L'ordre compte : 10xxx+ avant 1xxx, etc.
 CPU_GENERATIONS = [
+    (re.compile(r"Celeron[^0-9]*1000M", re.I), "ivy-bridge"),
     (re.compile(r"i[3579]-1[0-4]\d{3}"), "trop-recent"),
     (re.compile(r"i[3579]-2\d{3}"), "sandy-bridge"),
     (re.compile(r"i[3579]-3\d{3}"), "ivy-bridge"),
@@ -450,6 +455,7 @@ CPU_LABELS = {
 GPU_FAMILIES = [
     (re.compile(r"HD Graphics 3000|HD Graphics 2000", re.I), "non-metal", "HD 3000 (non-Metal)"),
     (re.compile(r"HD Graphics 4000", re.I), "intel-ivb", "HD 4000"),
+    (re.compile(r"Intel\(R\) HD Graphics(?!\s*\d)|HD Graphics(?!\s*\d)", re.I), "intel-hd-ivy", "Intel HD sans numéro (Celeron 1000M)"),
     (re.compile(r"Iris Pro Graphics 5200|Iris Graphics 5100|HD Graphics (4400|4600|5000)", re.I), "intel-haswell", "Iris/HD Haswell"),
     (re.compile(r"Iris Pro Graphics 6200|Iris Graphics 6100|HD Graphics (5300|5500|6000)", re.I), "intel-broadwell", "Iris/HD Broadwell"),
     (re.compile(r"Iris Graphics 5[45]0|HD Graphics (515|520|530)", re.I), "intel-skylake", "Iris/HD Skylake"),
@@ -468,6 +474,7 @@ GPU_FAMILIES = [
 # Repli par génération seule dans AUTO_FALLBACK si le GPU est inconnu.
 AUTO_TARGETS = {
     ("ivy-bridge", "intel-ivb"): "MacBookPro9,2",       # prouvée (hao)
+    ("ivy-bridge", "intel-hd-ivy"): "MacBookPro9,2",    # Celeron 1000M + injecteur
     ("ivy-bridge", "kepler"): "MacBookPro9,1",
     ("haswell", "intel-haswell"): "MacBookPro11,1",
     ("haswell", "kepler"): "MacBookPro11,3",
@@ -618,7 +625,11 @@ def decide_target(hw: Hardware, catalog: dict,
         "macOS 27. Cible la plus proche décidée automatiquement, à titre "
         "expérimental uniquement"
         + ("" if entry["status"] == "proven" else
-           " ; cible générée untested, boot non prouvé") + ".",
+           " ; cible générée untested, boot non prouvé")
+        + (" Celeron 1000M détecté : injecteur GPU codeless requis "
+           "(--injector gpu), pas de Metal, accélération non garantie."
+           if re.search(r"Celeron[^0-9]*1000M", hw.cpu or "", re.I) else "")
+        + ".",
         f"CPU {CPU_LABELS[family]}{gpu_part} → cible {entry['model']}.")
 
 
@@ -827,7 +838,9 @@ def ensure_boot_efi(esp: Path, opencore_zip: Path, log=print) -> None:
 
 def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
                  proposal: Proposal | None = None,
-                 options: EfiOptions | None = None) -> dict:
+                 options: EfiOptions | None = None,
+                 macos: dict | None = None, with_kexts: bool = False,
+                 wifi: bool = False, injector: str | None = None) -> dict:
     """Télécharge les pièces épinglées et lance build-efi.py de hao.
 
     Stubs macOS-only injectés avant le builder (cause de l'échec
@@ -904,6 +917,10 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
     applied = apply_efi_options(esp, options)
     log(f"Options appliquées au config.plist : boot-args "
         f"« {applied['boot_args']} », HideVerbose={options.hide_verbose}")
+    if with_kexts and macos is not None:
+        install_kexts(esp, macos, log, wifi=wifi)
+    if injector:
+        install_injector(esp, injector, log)
     check_no_apple_boot_efi(esp)
 
     zip_path = out_dir / "boot-efi.zip"
@@ -1358,6 +1375,405 @@ def prepare_kit(entry: dict, hw: Hardware, out_dir: Path,
     return manifest
 
 
+# ------------------------------------------------- versions macOS / kexts
+#
+# Sélecteur de version macOS, BaseSystem.dmg via macrecovery (serveurs
+# recovery Apple publics, téléchargement depuis Apple uniquement,
+# aucune redistribution), kexts Acidanthera épinglés assortis à la
+# version, et générateur d'injecteur kext codeless pour le hardware
+# sans kext dédié.
+#
+# Limites honnêtes :
+# - BaseSystem.dmg est l'environnement recovery/installation, pas
+#   macOS complet : l'installation télécharge ensuite le système.
+# - macOS 27 Golden Gate n'a pas de BaseSystem Intel (recovery
+#   arm64e) : route hao uniquement, voir --prepare.
+# - Un injecteur codeless n'est PAS un driver : il fait matcher un
+#   driver existant sur un device-id voisin et injecte des
+#   propriétés. Accélération non garantie, Metal impossible si le
+#   GPU ne le supporte pas matériellement.
+
+MACOS_VERSIONS = [
+    {"id": "13.7", "name": "Ventura", "kernel": "22.0.0",
+     "status": "intel-natif", "board_id": "Mac-4B682C642B45593E",
+     "os_type": "latest", "basesystem": True,
+     "warning": "Dernier macOS pour beaucoup de Mac 2017 ; Metal requis."},
+    {"id": "14.8", "name": "Sonoma", "kernel": "23.0.0",
+     "status": "intel-natif", "board_id": "Mac-827FAC58A8FDFA22",
+     "os_type": "default", "basesystem": True,
+     "warning": "Wi-Fi Broadcom legacy : root patches OCLP souvent requis."},
+    {"id": "15.7", "name": "Sequoia", "kernel": "24.0.0",
+     "status": "intel-natif", "board_id": "Mac-7BA5B2D9E42DDD94",
+     "os_type": "latest", "basesystem": True,
+     "warning": "AirportItlwm officiel arrêté à Sonoma : itlwm + HeliPort."},
+    {"id": "26.7", "name": "Tahoe", "kernel": "25.0.0",
+     "status": "intel-natif-dernier", "board_id": "Mac-27AD2F918AE68F61",
+     "os_type": "latest", "basesystem": True,
+     "warning": "Dernier macOS Intel natif. AppleHDA retiré : AppleALC "
+                "seul ne donne plus l'audio analogique."},
+    {"id": "27.2.1", "name": "Golden Gate", "kernel": "26.0.0",
+     "status": "experimental-hao", "board_id": None,
+     "os_type": None, "basesystem": False,
+     "warning": "Aucun BaseSystem Intel : image reconstruite via hao "
+                "(voir --prepare), Mac de test uniquement."},
+]
+
+
+def find_macos(version_id: str) -> dict | None:
+    wanted = (version_id or "").strip().lower()
+    for entry in MACOS_VERSIONS:
+        if wanted in (entry["id"], entry["name"].lower(),
+                      entry["id"].split(".")[0]):
+            return entry
+    return None
+
+
+def macos_label(entry: dict) -> str:
+    return (f"macOS {entry['id']} {entry['name']} "
+            f"[{entry['status']}]")
+
+
+# --- macrecovery : flux documenté des serveurs recovery Apple -------
+# 1. GET http://osrecovery.apple.com/ -> cookie de session
+# 2. POST /InstallationPayload/RecoveryImage (cid, sn=MLB générique,
+#    bid=board-id, k, os=latest|default) -> lignes AU/AH/CU/CH
+# 3. GET AU = BaseSystem.dmg, CU = BaseSystem.chunklist, AH = sha256
+# Le serveur ne valide que le board-id pour RecoveryImage ; le MLB
+# générique ci-dessous est celui des outils publics (macrecovery.py
+# d'OpenCorePkg). Aucun binaire Apple n'est redistribué : tout est
+# téléchargé depuis Apple par l'utilisateur.
+
+MACRECOVERY_HOST = "http://osrecovery.apple.com"
+MACRECOVERY_MLB = "00000000000000000"
+
+
+def macrecovery_request(entry: dict, cid: str = "0000000000000000",
+                        mlb: str = MACRECOVERY_MLB) -> dict:
+    """Construit la requête macrecovery (testable en dry-run)."""
+    if not entry.get("basesystem") or not entry.get("board_id"):
+        raise ValueError(
+            f"macOS {entry['id']} {entry['name']} : pas de BaseSystem "
+            "Intel téléchargeable (route hao, voir --prepare).")
+    return {
+        "session_url": MACRECOVERY_HOST + "/",
+        "url": MACRECOVERY_HOST + "/InstallationPayload/RecoveryImage",
+        "headers": {"User-Agent": "InternetRecovery/1.0",
+                    "Content-Type": "application/x-www-form-urlencoded"},
+        "body": {"cid": cid, "sn": mlb, "bid": entry["board_id"],
+                 "k": "0" * 64, "os": entry["os_type"]},
+    }
+
+
+def parse_macrecovery_response(text: str) -> dict:
+    """Réponse macrecovery : lignes 'AU: url', 'AH: sha256', etc."""
+    info = {}
+    for line in (text or "").splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            info[key.strip()] = value.strip()
+    if "AU" not in info:
+        raise RuntimeError(
+            "Réponse macrecovery sans URL BaseSystem (AU) : "
+            + (text or "")[:200])
+    return {"dmg_url": info["AU"], "dmg_sha256": info.get("AH", "").lower(),
+            "chunklist_url": info.get("CU", ""),
+            "product": info.get("AP", "")}
+
+
+def download_basesystem(entry: dict, out_dir: Path, log=print,
+                        dry_run: bool = False) -> dict:
+    """Télécharge BaseSystem.dmg + chunklist depuis Apple (reprise,
+    sha256 vérifié quand Apple le fournit dans la réponse)."""
+    import http.cookiejar
+    import urllib.parse
+    request = macrecovery_request(entry)
+    log(f"BaseSystem macOS {entry['id']} {entry['name']} via "
+        f"macrecovery (board-id {entry['board_id']}, os={entry['os_type']})")
+    log(f"  POST {request['url']} bid={request['body']['bid']}")
+    if dry_run:
+        log("  (dry-run : aucune requête réseau)")
+        return {"dry_run": True, "request": request}
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(jar))
+    opener.open(request["session_url"], timeout=30).read()
+    data = urllib.parse.urlencode(request["body"]).encode()
+    req = urllib.request.Request(request["url"], data=data,
+                                 headers=request["headers"])
+    with opener.open(req, timeout=30) as response:
+        info = parse_macrecovery_response(
+            response.read().decode("utf-8", "replace"))
+    log(f"  Produit Apple {info['product'] or '?'} : {info['dmg_url']}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dmg = out_dir / "BaseSystem.dmg"
+    sha = info["dmg_sha256"] if len(info["dmg_sha256"]) == 64 else None
+    if sha:
+        download_resumable(info["dmg_url"], dmg, sha, None, log)
+    else:
+        _download_unverified(info["dmg_url"], dmg, log)
+        log(f"  sha256 calculé : {sha256_file(dmg)} (non fourni par Apple)")
+    chunklist = None
+    if info["chunklist_url"]:
+        chunklist = out_dir / "BaseSystem.chunklist"
+        _download_unverified(info["chunklist_url"], chunklist, log)
+    return {"dmg": str(dmg), "chunklist": str(chunklist) if chunklist else None,
+            "product": info["product"], "sha256": sha256_file(dmg)}
+
+
+def _download_unverified(url: str, dest: Path, log=print) -> Path:
+    """Téléchargement avec reprise sans sha256 connu (chunklist)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_suffix(dest.suffix + ".part")
+    offset = part.stat().st_size if part.is_file() else 0
+    request = urllib.request.Request(url)
+    if offset:
+        request.add_header("Range", f"bytes={offset}-")
+    log(f"Téléchargement : {dest.name}")
+    with urllib.request.urlopen(request) as response:
+        append = offset > 0 and getattr(response, "status", 200) == 206
+        with part.open("ab" if append else "wb") as handle:
+            shutil.copyfileobj(response, handle, length=1024 * 1024)
+    part.replace(dest)
+    return dest
+
+
+# --- kexts Acidanthera épinglés, assortis à la version macOS --------
+# Versions relevées sur les releases officielles (2026-12-18).
+# L'URL d'asset exacte est résolue via l'API GitHub du tag épinglé,
+# jamais devinée. Ordre de chargement : Lilu d'abord, toujours.
+
+KEXT_CATALOG = [
+    {"name": "Lilu", "repo": "acidanthera/Lilu", "version": "1.7.2",
+     "role": "framework de patching (premier, toujours)",
+     "min_kernel": "8.0.0", "max_kernel": ""},
+    {"name": "VirtualSMC", "repo": "acidanthera/VirtualSMC",
+     "version": "1.3.8", "role": "émulation SMC",
+     "min_kernel": "8.0.0", "max_kernel": ""},
+    {"name": "WhateverGreen", "repo": "acidanthera/WhateverGreen",
+     "version": "1.7.1", "role": "patches GPU Intel/AMD/NVIDIA",
+     "min_kernel": "10.0.0", "max_kernel": ""},
+    {"name": "AppleALC", "repo": "acidanthera/AppleALC",
+     "version": "1.9.8", "role": "audio HD (codec layout via alcid)",
+     "min_kernel": "8.0.0", "max_kernel": "24.99.99",
+     "note": "Tahoe a retiré AppleHDA : AppleALC limité à Sequoia et "
+             "avant, audio Tahoe = autre route."},
+    {"name": "IntelMausi", "repo": "acidanthera/IntelMausi",
+     "version": "1.0.8", "role": "Ethernet Intel",
+     "min_kernel": "13.0.0", "max_kernel": ""},
+    {"name": "AirportItlwm", "repo": "OpenIntelWireless/itlwm",
+     "version": "v2.3.0", "role": "Wi-Fi Intel natif (build par macOS)",
+     "min_kernel": "19.0.0", "max_kernel": "23.99.99",
+     "note": "Builds officiels arrêtés à Sonoma ; Sequoia/Tahoe = "
+             "itlwm + HeliPort ou fork expérimental."},
+    {"name": "itlwm", "repo": "OpenIntelWireless/itlwm",
+     "version": "v2.3.0", "role": "Wi-Fi Intel via HeliPort",
+     "min_kernel": "19.0.0", "max_kernel": "25.99.99"},
+]
+KEXT_NOTES = [
+    "USB : pas de kext générique fiable, mapper ses ports "
+    "(USBToolBox/UTBMap ou USBMap) sur la machine réelle ; "
+    "USBInjectAll est obsolète, non téléchargé.",
+    "Golden Gate 27 : les kexts viennent des packs hao/OCLP de "
+    "l'image reconstruite, pas de cette sélection.",
+]
+
+
+def _kernel_tuple(text: str) -> tuple:
+    return tuple(int(p) for p in (text or "0").split(".") if p.isdigit())
+
+
+def kexts_for_macos(entry: dict, wifi: bool = False,
+                    ethernet: bool = True) -> list[dict]:
+    """Sélection assortie : cœur toujours, AppleALC/AirportItlwm
+    bornés par MaxKernel, Wi-Fi selon version."""
+    kernel = _kernel_tuple(entry["kernel"])
+    selected = []
+    for kext in KEXT_CATALOG:
+        name = kext["name"]
+        if name == "IntelMausi" and not ethernet:
+            continue
+        if name in ("AirportItlwm", "itlwm"):
+            if not wifi:
+                continue
+            # AirportItlwm natif jusqu'à Sonoma, itlwm ensuite.
+            if name == "AirportItlwm" and kernel > (23, 99, 99):
+                continue
+            if name == "itlwm" and kernel <= (23, 99, 99):
+                continue
+        if kext["max_kernel"] and kernel > _kernel_tuple(kext["max_kernel"]):
+            continue
+        if kernel < _kernel_tuple(kext["min_kernel"]):
+            continue
+        selected.append(kext)
+    return selected
+
+
+def resolve_kext_asset(kext: dict, opener=None) -> str:
+    """URL d'asset RELEASE du tag épinglé, via l'API GitHub officielle."""
+    api = (f"https://api.github.com/repos/{kext['repo']}/releases/"
+           f"tags/{kext['version']}")
+    request = urllib.request.Request(
+        api, headers={"Accept": "application/vnd.github+json",
+                      "User-Agent": "PTech-EFI-Creator"})
+    open_fn = opener or urllib.request.urlopen
+    with open_fn(request) as response:
+        release = json.loads(response.read().decode("utf-8"))
+    assets = [a for a in release.get("assets", [])
+              if a["name"].endswith(".zip")
+              and "DEBUG" not in a["name"].upper()]
+    preferred = [a for a in assets if "RELEASE" in a["name"].upper()]
+    chosen = (preferred or assets or [None])[0]
+    if chosen is None:
+        raise RuntimeError(
+            f"Aucun asset zip pour {kext['name']} {kext['version']}")
+    return chosen["browser_download_url"]
+
+
+def _find_kext_bundles(root: Path, name: str) -> list[Path]:
+    return sorted(p for p in root.rglob(f"{name}.kext") if p.is_dir())
+
+
+def add_kext_to_config(esp: Path, bundle_name: str,
+                       min_kernel: str = "", max_kernel: str = "") -> dict:
+    """Ajoute/remplace l'entrée Kernel.Add du kext dans config.plist."""
+    import plistlib
+    config_path = esp / "EFI" / "OC" / "config.plist"
+    with config_path.open("rb") as handle:
+        config = plistlib.load(handle)
+    bundle = esp / "EFI" / "OC" / "Kexts" / bundle_name
+    executable = bundle_name.removesuffix(".kext")
+    has_exec = (bundle / "Contents" / "MacOS" / executable).is_file()
+    entry = {
+        "Arch": "Any", "BundlePath": bundle_name, "Comment": "PTech",
+        "Enabled": True,
+        "ExecutablePath": f"Contents/MacOS/{executable}" if has_exec else "",
+        "MaxKernel": max_kernel, "MinKernel": min_kernel,
+        "PlistPath": "Contents/Info.plist",
+    }
+    adds = config.setdefault("Kernel", {}).setdefault("Add", [])
+    adds[:] = [a for a in adds if a.get("BundlePath") != bundle_name]
+    # Lilu toujours en premier.
+    if bundle_name == "Lilu.kext":
+        adds.insert(0, entry)
+    else:
+        adds.append(entry)
+    with config_path.open("wb") as handle:
+        plistlib.dump(config, handle, sort_keys=False)
+    return entry
+
+
+def install_kexts(esp: Path, entry: dict, log=print, wifi: bool = False,
+                  ethernet: bool = True) -> list[dict]:
+    """Télécharge les kexts assortis et les injecte dans l'EFI."""
+    if entry["id"].startswith("27"):
+        log("Golden Gate : kexts fournis par les packs hao de l'image, "
+            "sélection Acidanthera non appliquée.")
+        return []
+    cache = cache_dir() / "kexts"
+    cache.mkdir(parents=True, exist_ok=True)
+    installed = []
+    for kext in kexts_for_macos(entry, wifi=wifi, ethernet=ethernet):
+        url = resolve_kext_asset(kext)
+        zip_path = cache / f"{kext['name']}-{kext['version']}.zip"
+        if not zip_path.is_file():
+            _download_unverified(url, zip_path, log)
+        extract_dir = cache / f"{kext['name']}-{kext['version']}"
+        if not extract_dir.is_dir():
+            extract_zip(zip_path, extract_dir, log)
+        bundles = _find_kext_bundles(extract_dir, kext["name"])
+        if not bundles:
+            raise RuntimeError(
+                f"{kext['name']}.kext introuvable dans {zip_path.name}")
+        dest = esp / "EFI" / "OC" / "Kexts" / f"{kext['name']}.kext"
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(bundles[0], dest)
+        add_kext_to_config(esp, dest.name, kext["min_kernel"],
+                           kext["max_kernel"])
+        log(f"Kext installé : {kext['name']} {kext['version']} "
+            f"({kext['role']})")
+        installed.append(kext)
+    for note in KEXT_NOTES:
+        log("Note : " + note)
+    return installed
+
+
+# --- générateur d'injecteur kext codeless ----------------------------
+# Base : un Info.plist seul, sans code. Il fait matcher le driver
+# Apple existant sur un device-id non reconnu et injecte les
+# propriétés (spoof device-id, ig-platform-id, framebuffer).
+# Ce n'est pas un driver : si le GPU n'a pas de driver compatible
+# ou pas de Metal, l'injecteur ne créera ni l'un ni l'autre.
+
+INJECTOR_PROFILES = {
+    "celeron-1000m": {
+        "label": "Intel HD Graphics (Celeron 1000M, Ivy Bridge, sans numéro)",
+        "device_id": 0x0156, "spoof_id": 0x0166,
+        "spoof_label": "HD 4000",
+        "ig_platform_id": 0x01660003,
+        "warning": "GPU Ivy Bridge bas de gamme : pas de Metal, "
+                   "accélération non garantie, patch framebuffer "
+                   "WhateverGreen peut être nécessaire. Cible "
+                   "réaliste : Ventura/Sequoia via OCLP, pas Golden Gate.",
+    },
+}
+
+
+def make_gpu_injector(dest_dir: Path, profile_id: str = "celeron-1000m",
+                      log=print) -> Path:
+    """Crée PTechIntelHDInjector.kext (codeless) depuis la base."""
+    import plistlib
+    profile = INJECTOR_PROFILES[profile_id]
+    bundle = dest_dir / "PTechIntelHDInjector.kext"
+    contents = bundle / "Contents"
+    contents.mkdir(parents=True, exist_ok=True)
+    device_id = profile["device_id"]
+    spoof = profile["spoof_id"]
+    info = {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleIdentifier": "com.pamplemouche.PTechIntelHDInjector",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": "PTechIntelHDInjector",
+        "CFBundlePackageType": "KEXT",
+        "CFBundleShortVersionString": "1.0.0",
+        "CFBundleVersion": "1.0.0",
+        "IOKitPersonalities": {
+            "PTechIntelHD": {
+                "CFBundleIdentifier": "com.apple.driver.AppleIntelFramebufferCapri",
+                "IOClass": "AppleIntelFramebuffer",
+                "IONameMatch": "display",
+                "IOPCIPrimaryMatch": f"0x{device_id:04x}8086",
+                "IOProbeScore": 2000,
+                "IOProviderClass": "IOPCIDevice",
+                "model": profile["label"],
+                "device-id": spoof.to_bytes(4, "little"),
+                "AAPL,ig-platform-id": profile["ig_platform_id"].to_bytes(4, "little"),
+                "framebuffer-patch-enable": (1).to_bytes(4, "little"),
+                "framebuffer-stolenmem": (0x01300000).to_bytes(4, "little"),
+                "framebuffer-fbmem": (0x00900000).to_bytes(4, "little"),
+                "hda-gfx": "onboard-1",
+            },
+        },
+        "OSBundleRequired": "Root",
+    }
+    with (contents / "Info.plist").open("wb") as handle:
+        plistlib.dump(info, handle, sort_keys=False)
+    log(f"Injecteur créé : {bundle.name} — {profile['label']}, "
+        f"device-id 0x{device_id:04x} spoofé en 0x{spoof:04x} "
+        f"({profile['spoof_label']})")
+    log("Attention : " + profile["warning"])
+    return bundle
+
+
+def install_injector(esp: Path, profile_id: str = "celeron-1000m",
+                     log=print) -> Path:
+    kexts_dir = esp / "EFI" / "OC" / "Kexts"
+    bundle = make_gpu_injector(kexts_dir, profile_id, log)
+    add_kext_to_config(esp, bundle.name)
+    return bundle
+
+
 # ---------------------------------------------------------------------- GUI
 #
 # Interface sombre moderne, cartes : hardware, cible DÉCIDÉE
@@ -1503,6 +1919,34 @@ def run_gui(catalog: dict) -> int:
                                style="Horizontal.TProgressbar")
     progress.pack(fill="x", pady=(8, 0))
 
+    # --- version macOS + kexts + BaseSystem ---------------------------
+    mac_card = card(right, "VERSION macOS")
+    mac_card.pack(fill="x", pady=(0, 10))
+    macos_var = tk.StringVar(value=macos_label(MACOS_VERSIONS[-1]))
+    ttk.Combobox(mac_card, textvariable=macos_var, state="readonly",
+                 values=[macos_label(e) for e in MACOS_VERSIONS]
+                 ).pack(fill="x", pady=(0, 4))
+    macos_warn = label(mac_card, MACOS_VERSIONS[-1]["warning"], size=8,
+                       color=AMBER, wraplength=300)
+    macos_warn.pack(anchor="w", fill="x", pady=(0, 6))
+    kexts_var = tk.BooleanVar(value=True)
+    wifi_var = tk.BooleanVar(value=False)
+    injector_var = tk.BooleanVar(value=False)
+    check(mac_card, "Kexts Acidanthera assortis", kexts_var).pack(fill="x")
+    check(mac_card, "Wi-Fi Intel (AirportItlwm/itlwm)", wifi_var).pack(fill="x")
+    check(mac_card, "Injecteur GPU (Celeron 1000M)", injector_var).pack(fill="x")
+
+    def current_macos() -> dict:
+        for entry in MACOS_VERSIONS:
+            if macos_label(entry) == macos_var.get():
+                return entry
+        return MACOS_VERSIONS[-1]
+
+    def on_macos_change(*_args) -> None:
+        macos_warn.configure(text=current_macos()["warning"])
+
+    macos_var.trace_add("write", on_macos_change)
+
     # --- options (visibles, secondaires) ------------------------------
     opt_card = card(right, "OPTIONS EFI")
     opt_card.pack(fill="x", pady=(0, 10))
@@ -1607,8 +2051,8 @@ def run_gui(catalog: dict) -> int:
         return entry
 
     def run_work(kind: str) -> None:
-        entry = current_entry()
-        if entry is None or state["busy"]:
+        entry = None if kind == "basesystem" else current_entry()
+        if (entry is None and kind != "basesystem") or state["busy"]:
             return
         try:
             options = current_options()
@@ -1616,6 +2060,7 @@ def run_gui(catalog: dict) -> int:
             messagebox.showerror(APP_NAME, f"Options invalides : {exc}")
             return
         proposal, out_dir = state["proposal"], Path(out_var.get())
+        macos = current_macos()
         state["busy"] = True
         refresh()
         progress.start(12)
@@ -1625,7 +2070,14 @@ def run_gui(catalog: dict) -> int:
 
         def worker() -> None:
             try:
-                if kind == "prepare":
+                if kind == "basesystem":
+                    result = download_basesystem(
+                        macos, out_dir / "BaseSystem",
+                        log=lambda m: events.put(("log", m)))
+                    events.put(("done",
+                                f"BaseSystem téléchargé depuis Apple :\n"
+                                f"{result['dmg']}"))
+                elif kind == "prepare":
                     prepare_kit(entry, hw, out_dir,
                                 log=lambda m: events.put(("log", m)),
                                 proposal=proposal, options=options)
@@ -1636,7 +2088,11 @@ def run_gui(catalog: dict) -> int:
                 else:
                     generate_efi(entry, hw, out_dir,
                                  log=lambda m: events.put(("log", m)),
-                                 proposal=proposal, options=options)
+                                 proposal=proposal, options=options,
+                                 macos=macos, with_kexts=bool(kexts_var.get()),
+                                 wifi=bool(wifi_var.get()),
+                                 injector=("celeron-1000m"
+                                           if injector_var.get() else None))
                     events.put(("done",
                                 "EFI de base générée.\nRappel : ce n'est pas "
                                 "macOS 27 installé, et seule la cible "
@@ -1652,7 +2108,11 @@ def run_gui(catalog: dict) -> int:
                lambda: run_work("prepare"), primary=True),
     ]
     action_buttons[0].pack(side="left", padx=(0, 8))
-    action_buttons[1].pack(side="left")
+    action_buttons[1].pack(side="left", padx=(0, 8))
+    basesystem_button = button(actions, "Télécharger BaseSystem.dmg",
+                               lambda: run_work("basesystem"))
+    basesystem_button.pack(side="left")
+    action_buttons.append(basesystem_button)
 
     def on_force() -> None:
         entry = catalog["models"][combo.current()]
@@ -1717,6 +2177,22 @@ def build_parser() -> argparse.ArgumentParser:
                              "Apple vérifiées + EFI + script de finition Mac)")
     parser.add_argument("--list-models", action="store_true",
                         help="liste les modèles du catalogue")
+    parser.add_argument("--macos", default="27.2.1",
+                        help="version macOS cible : 13.7, 14.8, 15.7, "
+                             "26.7 (Tahoe), 27.2.1 (Golden Gate, hao)")
+    parser.add_argument("--list-macos", action="store_true",
+                        help="liste les versions macOS et leurs statuts")
+    parser.add_argument("--download-basesystem", action="store_true",
+                        help="télécharge BaseSystem.dmg depuis Apple "
+                             "(macrecovery) pour --macos, dans --out")
+    parser.add_argument("--kexts", action="store_true",
+                        help="télécharge et injecte les kexts Acidanthera "
+                             "assortis à --macos dans l'EFI générée")
+    parser.add_argument("--wifi", action="store_true",
+                        help="avec --kexts : kext Wi-Fi Intel assorti")
+    parser.add_argument("--injector", choices=["gpu", "none"], default=None,
+                        help="génère un injecteur kext codeless "
+                             "(gpu = Celeron 1000M Intel HD sans numéro)")
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
     parser.add_argument("--verbose", action="store_true", default=None,
                         help="boot verbose (-v dans boot-args)")
@@ -1786,12 +2262,32 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     catalog = load_catalog()
+    if args.list_macos:
+        for entry in MACOS_VERSIONS:
+            print(f"{macos_label(entry):<45} {entry['warning']}")
+        return 0
+    macos = find_macos(args.macos)
+    if macos is None:
+        print(f"ERREUR : version macOS inconnue {args.macos} (--list-macos)",
+              file=sys.stderr)
+        return 2
+    if args.download_basesystem:
+        out_dir = args.out or Path.cwd() / "PTech-BaseSystem"
+        try:
+            result = download_basesystem(macos, out_dir, dry_run=args.dry_run)
+        except Exception as exc:
+            print(f"ERREUR : {exc}", file=sys.stderr)
+            return 1
+        if not args.dry_run:
+            print(f"BaseSystem prêt : {result['dmg']}")
+        return 0
     if args.list_models:
         for entry in catalog["models"]:
             print(f"{entry['model']:<16} {entry['status']:<9} {entry['name']}")
         return 0
 
-    if not (args.detect or args.model or args.dry_run or args.prepare or args.out):
+    if not (args.detect or args.model or args.dry_run or args.prepare or args.out
+            or args.kexts or args.injector):
         return run_gui(catalog)
 
     try:
@@ -1805,6 +2301,11 @@ def main(argv: list[str] | None = None) -> int:
     proposal = decide_target(hw, catalog, override=args.model)
     entry = proposal.entry
     print(proposal.decision_line())
+    print(f"macOS cible : {macos_label(macos)} — {macos['warning']}")
+    if args.kexts:
+        names = ", ".join(k["name"] + " " + k["version"]
+                          for k in kexts_for_macos(macos, wifi=args.wifi))
+        print(f"Kexts assortis : {names or 'aucun (packs hao)'}")
     if proposal.justification:
         print(f"Justification : {proposal.justification}")
     if proposal.warning:
@@ -1828,7 +2329,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     out_dir = args.out or Path.cwd() / "PTech-EFI"
     try:
-        generate_efi(entry, hw, out_dir, proposal=proposal, options=options)
+        generate_efi(entry, hw, out_dir, proposal=proposal, options=options,
+                     macos=macos, with_kexts=args.kexts, wifi=args.wifi,
+                     injector=("celeron-1000m" if args.injector == "gpu"
+                               else None))
     except Exception as exc:
         print(f"ERREUR : {exc}", file=sys.stderr)
         return 1

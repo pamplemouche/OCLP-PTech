@@ -158,3 +158,45 @@ l'image finale sous Windows ; elle prépare tout le reste.
 - `tests/` — mapping, parsing WMI simulé, catalogue, garde-fous.
 - Workflow `.github/workflows/efi-creator-windows.yml` : build sur
   runner Windows, smoke tests, artifact exe + sha256.
+
+## Version macOS, BaseSystem, kexts, injecteur (v0.5.0)
+
+Carte « VERSION macOS » dans la GUI, `--macos` en CLI :
+13.7 Ventura, 14.8 Sonoma, 15.7 Sequoia, 26.7 Tahoe (dernier
+Intel natif), 27.2.1 Golden Gate (expérimental, route hao).
+`--list-macos` affiche statuts et avertissements.
+
+- **BaseSystem.dmg** (`--download-basesystem`, bouton GUI) :
+  téléchargé **depuis Apple uniquement** via le flux macrecovery
+  public (cookie de session sur `osrecovery.apple.com`, POST
+  `RecoveryImage` avec board-id de la version et MLB générique,
+  réponse AU/AH/CU), reprise, sha256 vérifié quand Apple le
+  fournit, `BaseSystem.chunklist` récupéré à côté. C'est
+  l'environnement recovery/installation, pas macOS complet :
+  l'installation télécharge ensuite le système. Golden Gate 27
+  n'a pas de BaseSystem Intel (recovery arm64e) : refus explicite,
+  route `--prepare`/hao. Aucune redistribution.
+- **Kexts assortis** (`--kexts`, `--wifi`) : Acidanthera épinglés
+  téléchargés depuis leurs releases GitHub officielles (asset
+  résolu via l'API du tag, jamais deviné) — Lilu 1.7.2,
+  VirtualSMC 1.3.8, WhateverGreen 1.7.1, AppleALC 1.9.8
+  (limité à Sequoia et avant, AppleHDA retiré de Tahoe),
+  IntelMausi 1.0.8, AirportItlwm v2.3.0 jusqu'à Sonoma puis
+  itlwm + HeliPort. Injection dans `EFI/OC/Kexts` +
+  `Kernel.Add` avec MinKernel/MaxKernel par version, Lilu
+  toujours premier. USB : mapper ses ports sur la machine
+  réelle (USBToolBox/UTBMap), USBInjectAll obsolète non fourni.
+  Golden Gate : kexts des packs hao, sélection non appliquée.
+- **Injecteur kext codeless** (`--injector gpu`) : si le hardware
+  n'a pas de kext dédié, l'app crée `PTechIntelHDInjector.kext`
+  (Info.plist seul, aucun code) depuis une base : matching PCI
+  device-id, spoof vers un device-id supporté, propriétés
+  framebuffer WhateverGreen. Cas concret : **Celeron 1000M**,
+  Intel HD Graphics sans numéro (Ivy Bridge, device-id 0x0156)
+  spoofé en HD 4000 0x0166, ig-platform-id 0x01660003. Le
+  Celeron 1000M est maintenant reconnu par la décision
+  automatique (cible Ivy untested + avertissement injecteur).
+  **Limite honnête : un injecteur n'est pas un driver.** Il fait
+  matcher un driver existant ; il ne crée ni accélération ni
+  Metal (absent matériellement sur ce GPU). Patch framebuffer
+  peut être nécessaire, cible réaliste Ventura/Sequoia via OCLP.

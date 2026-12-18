@@ -487,3 +487,101 @@ class TestOptionsEfi(unittest.TestCase):
         self.assertFalse(no_picker.verbose)
         with self.assertRaises(ValueError):
             ec.EfiOptions(picker_timeout=9999).validate()
+
+
+class TestMacosKextsInjecteur(unittest.TestCase):
+    def test_catalogue_versions(self):
+        ids = [e["id"] for e in ec.MACOS_VERSIONS]
+        self.assertEqual(ids, ["13.7", "14.8", "15.7", "26.7", "27.2.1"])
+        self.assertFalse(ec.find_macos("27.2.1")["basesystem"])
+        self.assertEqual(ec.find_macos("tahoe")["id"], "26.7")
+        self.assertIsNone(ec.find_macos("10.15"))
+
+    def test_requete_macrecovery_dry_run(self):
+        entry = ec.find_macos("15.7")
+        req = ec.macrecovery_request(entry)
+        self.assertEqual(req["body"]["bid"], "Mac-7BA5B2D9E42DDD94")
+        self.assertEqual(req["body"]["os"], "latest")
+        self.assertIn("osrecovery.apple.com", req["url"])
+        result = ec.download_basesystem(entry, Path("/tmp/bs-test"),
+                                        log=lambda m: None, dry_run=True)
+        self.assertTrue(result["dry_run"])
+        with self.assertRaises(ValueError):
+            ec.macrecovery_request(ec.find_macos("27.2.1"))
+
+    def test_parse_reponse_macrecovery(self):
+        info = ec.parse_macrecovery_response(
+            "AP: 041-00000\nAU: http://oscdn.apple.com/x/BaseSystem.dmg\n"
+            "AH: " + "A" * 64 + "\nCU: http://oscdn.apple.com/x/BaseSystem.chunklist\n")
+        self.assertTrue(info["dmg_url"].endswith("BaseSystem.dmg"))
+        self.assertEqual(info["dmg_sha256"], "a" * 64)
+
+    def test_selection_kexts_par_version(self):
+        sonoma = [k["name"] for k in ec.kexts_for_macos(
+            ec.find_macos("14.8"), wifi=True)]
+        self.assertIn("AirportItlwm", sonoma)
+        self.assertIn("AppleALC", sonoma)
+        tahoe = [k["name"] for k in ec.kexts_for_macos(
+            ec.find_macos("26.7"), wifi=True)]
+        self.assertIn("itlwm", tahoe)
+        self.assertNotIn("AirportItlwm", tahoe)
+        self.assertNotIn("AppleALC", tahoe)  # AppleHDA retiré
+        self.assertEqual(tahoe[0], "Lilu")
+        sans_wifi = [k["name"] for k in ec.kexts_for_macos(ec.find_macos("15.7"))]
+        self.assertNotIn("itlwm", sans_wifi)
+
+    def test_injecteur_celeron_1000m(self):
+        import plistlib
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = ec.make_gpu_injector(Path(tmp), log=lambda m: None)
+            plist = bundle / "Contents" / "Info.plist"
+            info = plistlib.loads(plist.read_bytes())
+            self.assertEqual(info["CFBundleIdentifier"],
+                             "com.pamplemouche.PTechIntelHDInjector")
+            self.assertNotIn("CFBundleExecutable", info)  # codeless
+            perso = info["IOKitPersonalities"]["PTechIntelHD"]
+            self.assertEqual(perso["IOPCIPrimaryMatch"], "0x01568086")
+            self.assertEqual(int.from_bytes(perso["device-id"], "little"),
+                             0x0166)
+            self.assertEqual(
+                int.from_bytes(perso["AAPL,ig-platform-id"], "little"),
+                0x01660003)
+
+    def test_celeron_1000m_mapping(self):
+        catalog = ec.load_catalog()
+        hw = ec.Hardware(available=True, smbios_model="Aspire E1-571",
+                         cpu="Intel(R) Celeron(R) CPU 1000M @ 1.80GHz",
+                         gpus=["Intel(R) HD Graphics"])
+        proposal = ec.decide_target(hw, catalog)
+        self.assertFalse(proposal.blocked)
+        self.assertEqual(proposal.entry["model"], "MacBookPro9,2")
+        self.assertIn("injecteur", proposal.warning)
+        self.assertIn("Metal", proposal.warning)
+
+    def test_config_kernel_add(self):
+        import plistlib
+        with tempfile.TemporaryDirectory() as tmp:
+            esp = Path(tmp)
+            oc = esp / "EFI" / "OC"
+            (oc / "Kexts" / "Lilu.kext" / "Contents" / "MacOS").mkdir(parents=True)
+            (oc / "Kexts" / "Lilu.kext" / "Contents" / "MacOS" / "Lilu").write_bytes(b"x")
+            (oc / "config.plist").write_bytes(plistlib.dumps(
+                {"Kernel": {"Add": [{"BundlePath": "WhateverGreen.kext"}]}}))
+            ec.add_kext_to_config(esp, "Lilu.kext", "8.0.0", "")
+            config = plistlib.loads((oc / "config.plist").read_bytes())
+            adds = config["Kernel"]["Add"]
+            self.assertEqual(adds[0]["BundlePath"], "Lilu.kext")
+            self.assertEqual(adds[0]["ExecutablePath"], "Contents/MacOS/Lilu")
+            self.assertEqual(adds[0]["MinKernel"], "8.0.0")
+            # ré-ajout = remplacement, pas doublon
+            ec.add_kext_to_config(esp, "Lilu.kext", "8.0.0", "")
+            config = plistlib.loads((oc / "config.plist").read_bytes())
+            self.assertEqual(len(config["Kernel"]["Add"]), 2)
+
+    def test_cli_macos(self):
+        args = ec.build_parser().parse_args(
+            ["--macos", "15.7", "--kexts", "--wifi", "--injector", "gpu",
+             "--download-basesystem"])
+        self.assertEqual(args.macos, "15.7")
+        self.assertTrue(args.kexts and args.wifi and args.download_basesystem)
+        self.assertEqual(args.injector, "gpu")
