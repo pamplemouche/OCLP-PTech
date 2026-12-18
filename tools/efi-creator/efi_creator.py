@@ -1511,8 +1511,8 @@ def prepare_kit(entry: dict, hw: Hardware, out_dir: Path,
 
 MACOS_VERSIONS = [
     {"id": "13.7", "name": "Ventura", "kernel": "22.0.0",
-     "status": "intel-natif", "board_id": "Mac-4B682C642B45593E",
-     "os_type": "latest", "basesystem": True,
+     "status": "intel-natif", "board_id": "Mac-B4831CEBD52A0C4C",
+     "os_type": "default", "basesystem": True,
      "warning": "Dernier macOS pour beaucoup de Mac 2017 ; Metal requis."},
     {"id": "14.8", "name": "Sonoma", "kernel": "23.0.0",
      "status": "intel-natif", "board_id": "Mac-827FAC58A8FDFA22",
@@ -1520,10 +1520,10 @@ MACOS_VERSIONS = [
      "warning": "Wi-Fi Broadcom legacy : root patches OCLP souvent requis."},
     {"id": "15.7", "name": "Sequoia", "kernel": "24.0.0",
      "status": "intel-natif", "board_id": "Mac-7BA5B2D9E42DDD94",
-     "os_type": "latest", "basesystem": True,
+     "os_type": "default", "basesystem": True,
      "warning": "AirportItlwm officiel arrêté à Sonoma : itlwm + HeliPort."},
     {"id": "26.7", "name": "Tahoe", "kernel": "25.0.0",
-     "status": "intel-natif-dernier", "board_id": "Mac-27AD2F918AE68F61",
+     "status": "intel-natif-dernier", "board_id": "Mac-CFF7D910A743CAAF",
      "os_type": "latest", "basesystem": True,
      "warning": "Dernier macOS Intel natif. AppleHDA retiré : AppleALC "
                 "seul ne donne plus l'audio analogique."},
@@ -1563,9 +1563,21 @@ MACRECOVERY_HOST = "http://osrecovery.apple.com"
 MACRECOVERY_MLB = "00000000000000000"
 
 
-def macrecovery_request(entry: dict, cid: str = "0000000000000000",
-                        mlb: str = MACRECOVERY_MLB) -> dict:
-    """Construit la requête macrecovery (testable en dry-run)."""
+def _macrecovery_id(length: int) -> str:
+    import random
+    import string
+    return "".join(random.choices(string.hexdigits[:16].upper(), k=length))
+
+
+def macrecovery_request(entry: dict, cid: str | None = None,
+                        mlb: str = MACRECOVERY_MLB,
+                        os_type: str | None = None) -> dict:
+    """Construit la requête macrecovery (testable en dry-run).
+
+    Conforme à macrecovery.py d'OpenCorePkg : cid aléatoire 16 hex,
+    k et fg aléatoires 64 hex (fg manquait : erreur 400 Tahoe),
+    Content-Type text/plain, cookie de session requis.
+    """
     if not entry.get("basesystem") or not entry.get("board_id"):
         raise ValueError(
             f"macOS {entry['id']} {entry['name']} : pas de BaseSystem "
@@ -1573,10 +1585,14 @@ def macrecovery_request(entry: dict, cid: str = "0000000000000000",
     return {
         "session_url": MACRECOVERY_HOST + "/",
         "url": MACRECOVERY_HOST + "/InstallationPayload/RecoveryImage",
-        "headers": {"User-Agent": "InternetRecovery/1.0",
-                    "Content-Type": "application/x-www-form-urlencoded"},
-        "body": {"cid": cid, "sn": mlb, "bid": entry["board_id"],
-                 "k": "0" * 64, "os": entry["os_type"]},
+        "headers": {"Host": "osrecovery.apple.com",
+                    "Connection": "close",
+                    "User-Agent": "InternetRecovery/1.0",
+                    "Content-Type": "text/plain"},
+        "body": {"cid": cid or _macrecovery_id(16), "sn": mlb,
+                 "bid": entry["board_id"], "k": _macrecovery_id(64),
+                 "fg": _macrecovery_id(64),
+                 "os": os_type or entry["os_type"]},
     }
 
 
@@ -1612,13 +1628,36 @@ def download_basesystem(entry: dict, out_dir: Path, log=print,
     jar = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(
         urllib.request.HTTPCookieProcessor(jar))
-    opener.open(request["session_url"], timeout=30).read()
-    data = urllib.parse.urlencode(request["body"]).encode()
-    req = urllib.request.Request(request["url"], data=data,
-                                 headers=request["headers"])
-    with opener.open(req, timeout=30) as response:
-        info = parse_macrecovery_response(
-            response.read().decode("utf-8", "replace"))
+    session_req = urllib.request.Request(
+        request["session_url"],
+        headers={"Host": "osrecovery.apple.com", "Connection": "close",
+                 "User-Agent": "InternetRecovery/1.0"})
+    opener.open(session_req, timeout=30).read()
+    info = None
+    last_error = ""
+    for os_type in dict.fromkeys(
+            [entry["os_type"], "latest", "default"]):
+        attempt = macrecovery_request(entry, os_type=os_type)
+        data = urllib.parse.urlencode(attempt["body"]).encode()
+        req = urllib.request.Request(attempt["url"], data=data,
+                                     headers=attempt["headers"])
+        try:
+            with opener.open(req, timeout=30) as response:
+                info = parse_macrecovery_response(
+                    response.read().decode("utf-8", "replace"))
+            if os_type != entry["os_type"]:
+                log(f"  os={entry['os_type']} refuse, os={os_type} accepte")
+            break
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", "replace")[:500]
+            last_error = f"HTTP {exc.code} os={os_type} : {body}"
+            log(f"  macrecovery {last_error}")
+            if exc.code not in (400, 403):
+                raise RuntimeError(f"macrecovery a refuse : {last_error}")
+    if info is None:
+        raise RuntimeError(
+            "macrecovery a refuse toutes les variantes "
+            f"(board-id {entry['board_id']}) : {last_error}")
     log(f"  Produit Apple {info['product'] or '?'} : {info['dmg_url']}")
     out_dir.mkdir(parents=True, exist_ok=True)
     dmg = out_dir / "BaseSystem.dmg"

@@ -498,10 +498,23 @@ class TestMacosKextsInjecteur(unittest.TestCase):
         self.assertIsNone(ec.find_macos("10.15"))
 
     def test_requete_macrecovery_dry_run(self):
+        # Board-ids et os selon recovery_urls.txt OpenCorePkg 1.0.8.
+        expected = {
+            "13.7": ("Mac-B4831CEBD52A0C4C", "default"),
+            "14.8": ("Mac-827FAC58A8FDFA22", "default"),
+            "15.7": ("Mac-7BA5B2D9E42DDD94", "default"),
+            "26.7": ("Mac-CFF7D910A743CAAF", "latest"),
+        }
+        for version, (bid, os_type) in expected.items():
+            req = ec.macrecovery_request(ec.find_macos(version))
+            self.assertEqual(req["body"]["bid"], bid, version)
+            self.assertEqual(req["body"]["os"], os_type, version)
+            self.assertEqual(len(req["body"]["cid"]), 16)
+            self.assertEqual(len(req["body"]["k"]), 64)
+            self.assertEqual(len(req["body"]["fg"]), 64)
+            self.assertEqual(req["headers"]["Content-Type"], "text/plain")
         entry = ec.find_macos("15.7")
         req = ec.macrecovery_request(entry)
-        self.assertEqual(req["body"]["bid"], "Mac-7BA5B2D9E42DDD94")
-        self.assertEqual(req["body"]["os"], "latest")
         self.assertIn("osrecovery.apple.com", req["url"])
         result = ec.download_basesystem(entry, Path("/tmp/bs-test"),
                                         log=lambda m: None, dry_run=True)
