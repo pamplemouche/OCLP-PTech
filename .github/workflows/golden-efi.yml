@@ -131,6 +131,21 @@ jobs:
           rm -rf esp/EFI/APPLE esp/System
           find esp -type f | sort
 
+      - name: Compléter config.plist pour OpenCore 1.0.8 (HideVerbose)
+        run: |
+          python3 - <<'PYEOF'
+          import plistlib
+          path = "esp/EFI/OC/config.plist"
+          with open(path, "rb") as f:
+              cfg = plistlib.load(f)
+          for drv in cfg.get("UEFI", {}).get("Drivers", []):
+              if isinstance(drv, dict):
+                  drv.setdefault("HideVerbose", False)
+          with open(path, "wb") as f:
+              plistlib.dump(cfg, f, sort_keys=False)
+          print("HideVerbose ajouté aux drivers UEFI")
+          PYEOF
+
       - name: Garde-fou — aucun binaire Apple dans l'EFI
         run: |
           if find esp \( -path "*CoreServices/boot.efi" -o -path "*/APPLE/*" \) | grep -q .; then
