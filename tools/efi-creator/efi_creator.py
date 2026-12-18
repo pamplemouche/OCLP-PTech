@@ -1741,7 +1741,17 @@ def options_from_args(args) -> EfiOptions:
 
 
 
+def _force_utf8():
+    # Console Windows cp1252 : les accents et fleches plantaient print().
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _force_utf8()
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["--run-builder"]:
         # Mode caché de l'exe onefile : exécute build-efi.py de hao
