@@ -34,19 +34,30 @@ jobs:
           cd dist && shasum -a 256 OCLP-PTech.dmg OCLP-PTech.pkg | tee OCLP-PTech-macos.sha256 && ls -lh
       - name: Smoke launch binary (5s)
         run: |
-          ./dist/OCLP-PTech.app/Contents/MacOS/OCLP-PTech &
+          ./dist/OCLP-PTech.app/Contents/MacOS/OCLP-PTech > /tmp/smoke-launch.log 2>&1 &
           pid=$!
           sleep 5
           if kill -0 "$pid" 2>/dev/null; then
-            echo "smoke launch OK: binary still running after 5s"
+            echo "smoke launch: binary still running after 5s"
             kill "$pid"
             wait "$pid" 2>/dev/null || true
+            code=0
           else
             code=0
             wait "$pid" || code=$?
+          fi
+          echo "--- smoke launch output ---"
+          cat /tmp/smoke-launch.log || true
+          echo "--- end smoke launch output ---"
+          if grep -Eq "Traceback|ModuleNotFound" /tmp/smoke-launch.log; then
+            echo "smoke launch FAILED: traceback/ModuleNotFound in output"
+            exit 1
+          fi
+          if [ "$code" -ne 0 ]; then
             echo "smoke launch FAILED: binary exited early with code $code"
             exit 1
           fi
+          echo "smoke launch OK: exit code 0 early is OK headless, or still running after 5s"
       - name: Smoke test app bundle
         run: |
           test -x dist/OCLP-PTech.app/Contents/MacOS/OCLP-PTech
