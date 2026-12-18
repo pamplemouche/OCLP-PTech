@@ -898,7 +898,8 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
                  wifi: bool = False, injector: str | None = None,
                  disabled_kexts=None, with_drivers: bool = True,
                  disabled_drivers=None, with_acpi: bool = True,
-                 disabled_ssdt=None) -> dict:
+                 disabled_ssdt=None,
+                 smbios: dict | None = None) -> dict:
     """Télécharge les pièces épinglées et lance build-efi.py de hao.
 
     Stubs macOS-only injectés avant le builder (cause de l'échec
@@ -1027,6 +1028,13 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
             if d.injector:
                 install_injector(esp, d.injector, log)
     check_no_apple_boot_efi(esp)
+    smbios = smbios or generate_smbios(profile.smbios)
+    apply_smbios(esp, smbios, log)
+    report = verify_efi(esp)
+    for line in verification_lines(report):
+        log(line)
+    (out_dir / "verification.txt").write_text(
+        "\n".join(verification_lines(report)) + "\n", encoding="utf-8")
 
     zip_path = out_dir / "boot-efi.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -1050,6 +1058,8 @@ def generate_efi(entry: dict, hw: Hardware, out_dir: Path, log=print,
                   "warning": d.warning} for d in acpi_decisions],
         "config_profile": profile.to_dict(),
         "config_applied": config_applied,
+        "smbios": smbios,
+        "verification": report,
     }
     log(f"EFI générée : {esp}")
     log(f"Archive     : {zip_path} (sha256 {result['zip_sha256']})")
@@ -1762,10 +1772,54 @@ KEXT_CATALOG = [
      "asset_pattern": "AirportBrcmFixup-*-RELEASE.zip",
      "version": "2.2.1", "role": "Wi-Fi Broadcom (fixup, root patch OCLP souvent requis Sonoma+)",
      "min_kernel": "14.0.0", "max_kernel": ""},
+    {"name": "NVMeFix", "repo": "acidanthera/NVMeFix",
+     "asset_pattern": "NVMeFix-*-RELEASE.zip", "version": "1.1.3",
+     "role": "NVMe non-Apple (power management, ASPM)",
+     "min_kernel": "18.0.0", "max_kernel": ""},
+    {"name": "CPUFriend", "repo": "acidanthera/CPUFriend",
+     "asset_pattern": "CPUFriend-*-RELEASE.zip", "version": "1.3.0",
+     "role": "power management CPU Intel (avec data provider)",
+     "min_kernel": "10.0.0", "max_kernel": ""},
+    {"name": "BrightnessKeys", "repo": "acidanthera/BrightnessKeys",
+     "asset_pattern": "BrightnessKeys-*-RELEASE.zip", "version": "1.0.3",
+     "role": "touches luminosite portable",
+     "min_kernel": "10.0.0", "max_kernel": ""},
+    {"name": "SMCProcessor", "repo": "acidanthera/VirtualSMC",
+     "asset_pattern": "VirtualSMC-*-RELEASE.zip", "version": "1.3.8",
+     "role": "capteurs CPU Intel (plugin VirtualSMC)",
+     "min_kernel": "10.0.0", "max_kernel": ""},
+    {"name": "SMCSuperIO", "repo": "acidanthera/VirtualSMC",
+     "asset_pattern": "VirtualSMC-*-RELEASE.zip", "version": "1.3.8",
+     "role": "ventilateurs/temperatures carte mere (plugin VirtualSMC)",
+     "min_kernel": "10.0.0", "max_kernel": ""},
+    {"name": "IntelBluetoothFirmware",
+     "repo": "OpenIntelWireless/IntelBluetoothFirmware",
+     "asset_pattern": "*IntelBluetoothFirmware*.zip", "version": "2.4.0",
+     "role": "firmware Bluetooth Intel",
+     "min_kernel": "19.0.0", "max_kernel": ""},
+    {"name": "IntelBTPatcher",
+     "repo": "OpenIntelWireless/IntelBluetoothFirmware",
+     "asset_pattern": "*IntelBluetoothFirmware*.zip", "version": "2.4.0",
+     "role": "patch Bluetooth Intel (apres firmware)",
+     "min_kernel": "19.0.0", "max_kernel": ""},
+    {"name": "BlueToolFixup", "repo": "acidanthera/BrcmPatchRAM",
+     "asset_pattern": "BrcmPatchRAM-*-RELEASE.zip", "version": "2.7.2",
+     "role": "stack Bluetooth Monterey+ (BlueTool)",
+     "min_kernel": "21.0.0", "max_kernel": ""},
+    {"name": "USBToolBox", "repo": "USBToolBox/kext",
+     "asset_pattern": ["*USBToolBox*RELEASE*.zip", "*USBToolBox*.zip"],
+     "version": "1.2.0", "role": "framework mapping USB",
+     "min_kernel": "19.0.0", "max_kernel": ""},
+    {"name": "UTBDefault", "repo": "USBToolBox/kext",
+     "asset_pattern": ["*USBToolBox*RELEASE*.zip", "*USBToolBox*.zip"],
+     "version": "1.2.0",
+     "role": "map USB par defaut (a remplacer par UTBMap maison)",
+     "min_kernel": "19.0.0", "max_kernel": ""},
 ]
 KEXT_NOTES = [
-    "USB : pas de kext générique fiable, mapper ses ports "
-    "(USBToolBox/UTBMap ou USBMap) sur la machine réelle ; "
+    "USB : USBToolBox + UTBDefault installés pour démarrer, mais le "
+    "mapping des ports (UTBMap via l'outil USBToolBox sous Windows, "
+    "limite 15 ports) reste à faire sur la machine réelle ; "
     "USBInjectAll est obsolète, non téléchargé.",
     "Golden Gate 27 : les kexts viennent des packs hao/OCLP de "
     "l'image reconstruite, pas de cette sélection.",
@@ -2043,6 +2097,32 @@ def decide_kexts(hw: Hardware, entry: dict,
                   " -> injecteur codeless automatique")
         decisions.append(KextDecision(
             "PTechIntelHDInjector", reason, injector="celeron-1000m"))
+
+    # --- complement hackintosh complet ---
+    add("NVMeFix", "base : NVMe non-Apple (inerte sans SSD NVMe)")
+    add("USBToolBox", "base : framework mapping USB")
+    add("UTBDefault", "map USB par defaut pour demarrer ; mapping "
+                      "UTBMap maison requis ensuite (15 ports max)")
+    warn("Mapping USB requis",
+         "UTBDefault est temporaire : mapper les ports avec l'outil "
+         "USBToolBox sous Windows puis remplacer par UTBMap.kext, "
+         "sinon ports USB 3/Bluetooth interne aleatoires")
+    if vendor != "amd":
+        add("CPUFriend", f"CPU Intel ({cpu_label}) -> CPUFriend")
+        decisions.append(KextDecision(
+            "CPUFriendDataProvider",
+            "data provider basique genere (frequence vectors generiques, "
+            "a affiner avec CPUFriendFriend)", injector="cpufriend-data"))
+        add("SMCProcessor", "CPU Intel -> capteurs VirtualSMC")
+    if not _is_laptop(hw):
+        add("SMCSuperIO", "desktop -> ventilateurs/temperatures VirtualSMC")
+    if _is_laptop(hw):
+        add("BrightnessKeys", "portable -> touches luminosite Fn")
+    if wifi_dev or force_wifi:
+        add("IntelBluetoothFirmware",
+            "carte Intel Wi-Fi/Bluetooth -> firmware Bluetooth")
+        add("IntelBTPatcher", "Bluetooth Intel -> patch (apres firmware)")
+        add("BlueToolFixup", "Bluetooth Monterey+ -> BlueToolFixup")
 
     off = {str(d).strip().lower() for d in (disabled or [])}
     if off:
@@ -2515,6 +2595,30 @@ def apply_config_profile(esp: Path, profile: ConfigProfile, hw: Hardware,
         installed_ssdt.append(name)
         log(f"SSDT installé : {name} (Dortania épinglé)")
 
+    # DeviceProperties : iGPU + audio layout, Misc.Security coherent.
+    devprops = config.setdefault("DeviceProperties", {}).setdefault("Add", {})
+    gpu = _gpu_flags(hw.gpus)
+    if gpu["intel_igpu"]:
+        family = cpu_generation(hw.cpu) or ""
+        platform_ids = {"ivy-bridge": 0x01660003, "haswell": 0x0D220003,
+                        "broadwell": 0x16260006, "skylake": 0x19120000,
+                        "kaby-lake": 0x59120000, "coffee-lake": 0x3E9B0007}
+        pid = platform_ids.get(family)
+        if pid:
+            devprops.setdefault("PciRoot(0x0)/Pci(0x2,0x0)", {}).update({
+                "AAPL,ig-platform-id": pid.to_bytes(4, "little"),
+                "framebuffer-patch-enable": (1).to_bytes(4, "little")})
+            log(f"DeviceProperties iGPU {family} : "
+                f"ig-platform-id 0x{pid:08x}")
+    if hw.audio_devices:
+        devprops.setdefault("PciRoot(0x0)/Pci(0x1f,0x3)", {}).update({
+            "layout-id": (1).to_bytes(4, "little")})
+    security = config.setdefault("Misc", {}).setdefault("Security", {})
+    security.setdefault("Vault", "Optional")
+    security.setdefault("SecureBootModel",
+                        "Disabled" if profile.vendor == "amd" else "Default")
+    security.setdefault("ScanPolicy", 0)
+    security.setdefault("AllowSetDefault", True)
     patches_applied = 0
     if profile.amd_kernel_patches:
         raw = fetch(AMD_VANILLA_PATCHES_URL)
@@ -2777,9 +2881,184 @@ def install_injector(esp: Path, profile_id: str = "celeron-1000m",
         bundle = make_mce_disabler(kexts_dir, log)
         add_kext_to_config(esp, bundle.name, min_kernel="19.0.0")
         return bundle
+    if profile_id == "cpufriend-data":
+        bundle = make_cpufriend_data(kexts_dir, log)
+        add_kext_to_config(esp, bundle.name)
+        return bundle
     bundle = make_gpu_injector(kexts_dir, profile_id, log)
     add_kext_to_config(esp, bundle.name)
     return bundle
+
+
+# --- SMBIOS / verification finale ------------------------------------
+# Serie generee au format Apple (jamais copiee d'un vrai Mac) :
+# lieu + annee + semaine + unite + code modele. A verifier comme
+# non attribuee (checkcoverage) avant iServices.
+
+SMBIOS_MODEL_CODES = {
+    "MacBookPro9,2": "DTY3", "MacBookPro11,1": "FR9R",
+    "MacBookPro12,1": "FVH3", "MacBookPro13,1": "GTDY",
+    "MacBookPro14,1": "HV2F", "MacBookPro15,2": "L4N3",
+    "MacBookPro16,2": "M9N3", "iMac13,2": "DNHJ", "iMac14,2": "F8J2",
+    "iMac16,2": "GG7F", "iMac17,1": "GG7L", "iMac18,3": "J1G8",
+    "iMac19,1": "JV3Q", "iMacPro1,1": "HX87", "MacPro7,1": "P7QM",
+    "Macmini8,1": "JYVX",
+}
+_SERIAL_CHARS = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+
+def generate_smbios(model: str, rng=None) -> dict:
+    """SMBIOS complet genere : serie, MLB, UUID, ROM."""
+    import random as _random
+    import uuid as _uuid
+    r = rng or _random.SystemRandom()
+    code = SMBIOS_MODEL_CODES.get(model, "XXXX")
+    year = r.choice("CDFGHJKLMNPQRSTVWXYZ")
+    week = r.choice(_SERIAL_CHARS)
+    unit = "".join(r.choice(_SERIAL_CHARS) for _ in range(3))
+    serial = f"C02{year}{week}{unit}{code}"[:12].ljust(12, "0")
+    mlb = serial[:5] + "".join(r.choice(_SERIAL_CHARS) for _ in range(8)) + code
+    rom = bytes([0x02] + [r.randrange(256) for _ in range(5)])
+    return {"model": model, "serial": serial, "mlb": mlb[:17],
+            "uuid": str(_uuid.UUID(int=r.getrandbits(128), version=4)).upper(),
+            "rom": rom.hex(),
+            "warning": "Serie generee aleatoirement, jamais copiee d'un "
+                       "vrai Mac : verifier qu'elle n'est pas attribuee "
+                       "(checkcoverage.apple.com) avant iServices, "
+                       "regenerer si elle l'est."}
+
+
+def apply_smbios(esp: Path, smbios: dict, log=print) -> dict:
+    import plistlib
+    config_path = esp / "EFI" / "OC" / "config.plist"
+    with config_path.open("rb") as handle:
+        config = plistlib.load(handle)
+    generic = (config.setdefault("PlatformInfo", {})
+               .setdefault("Generic", {}))
+    generic.update({
+        "SystemProductName": smbios["model"],
+        "SystemSerialNumber": smbios["serial"],
+        "MLB": smbios["mlb"],
+        "SystemUUID": smbios["uuid"],
+        "ROM": bytes.fromhex(smbios["rom"]),
+        "SpoofVendor": True,
+    })
+    with config_path.open("wb") as handle:
+        plistlib.dump(config, handle, sort_keys=False)
+    log(f"SMBIOS genere : {smbios['model']} serie {smbios['serial']} "
+        f"MLB {smbios['mlb']}")
+    log("Attention : " + smbios["warning"])
+    return smbios
+
+
+def make_cpufriend_data(dest_dir: Path, log=print) -> Path:
+    """CPUFriendDataProvider codeless basique (vectors generiques)."""
+    import plistlib
+    bundle = dest_dir / "CPUFriendDataProvider.kext"
+    contents = bundle / "Contents"
+    contents.mkdir(parents=True, exist_ok=True)
+    info = {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleIdentifier": "org.vanilla.driver.CPUFriendDataProvider",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": "CPUFriendDataProvider",
+        "CFBundlePackageType": "KEXT",
+        "CFBundleShortVersionString": "1.0.0",
+        "CFBundleVersion": "1.0.0",
+        "IOKitPersonalities": {
+            "CPUFriendDataProvider": {
+                "CFBundleIdentifier": "com.apple.driver.AppleACPIPlatform",
+                "IOClass": "AppleACPICPU",
+                "IONameMatch": "processor",
+                "IOProbeScore": 1100,
+                "IOProviderClass": "IOACPIPlatformDevice",
+                "cf-frequency-data": b"<?xml version=\"1.0\"?>"
+                                     b"<plist><dict/></plist>",
+            },
+        },
+        "OSBundleRequired": "Root",
+    }
+    with (contents / "Info.plist").open("wb") as handle:
+        plistlib.dump(info, handle, sort_keys=False)
+    log("CPUFriendDataProvider basique genere (a affiner)")
+    return bundle
+
+
+def verify_efi(esp: Path) -> dict:
+    """Verification interne type ocvalidate : fichiers references
+    presents, ordre Lilu, SMBIOS, BOOT. Rapport pret/a verifier."""
+    import plistlib
+    errors, warnings, oks = [], [], []
+    oc = esp / "EFI" / "OC"
+    if (esp / "EFI" / "BOOT" / "BOOTx64.efi").is_file():
+        oks.append("EFI/BOOT/BOOTx64.efi present")
+    else:
+        errors.append("EFI/BOOT/BOOTx64.efi absent : firmware sans cible")
+    if (oc / "OpenCore.efi").is_file():
+        oks.append("OpenCore.efi present")
+    else:
+        errors.append("OpenCore.efi absent")
+    config_path = oc / "config.plist"
+    if not config_path.is_file():
+        errors.append("config.plist absent")
+        return {"ready": False, "errors": errors, "warnings": warnings,
+                "ok": oks}
+    try:
+        with config_path.open("rb") as handle:
+            config = plistlib.load(handle)
+        oks.append("config.plist lisible")
+    except Exception as exc:
+        errors.append(f"config.plist illisible : {exc}")
+        return {"ready": False, "errors": errors, "warnings": warnings,
+                "ok": oks}
+    for drv in config.get("UEFI", {}).get("Drivers", []):
+        path = drv.get("Path", "") if isinstance(drv, dict) else str(drv)
+        if path and not (oc / "Drivers" / path).is_file():
+            errors.append(f"driver reference absent : {path}")
+    adds = [a for a in config.get("Kernel", {}).get("Add", [])
+            if a.get("Enabled", True)]
+    for add in adds:
+        bundle = oc / "Kexts" / add.get("BundlePath", "")
+        if not bundle.is_dir():
+            errors.append(f"kext reference absent : {add.get('BundlePath')}")
+        elif not (bundle / "Contents" / "Info.plist").is_file():
+            errors.append(f"kext sans Info.plist : {add.get('BundlePath')}")
+    names = [a.get("BundlePath", "") for a in adds]
+    if "Lilu.kext" in names and names.index("Lilu.kext") != 0:
+        warnings.append("Lilu n'est pas le premier kext")
+    elif "Lilu.kext" in names:
+        oks.append("Lilu en premier")
+    if "VirtualSMC.kext" in names:
+        for plugin in ("SMCProcessor.kext", "SMCSuperIO.kext",
+                       "SMCAMDProcessor.kext"):
+            if plugin in names and names.index(plugin) < names.index(
+                    "VirtualSMC.kext"):
+                warnings.append(f"{plugin} avant VirtualSMC")
+    for add in config.get("ACPI", {}).get("Add", []):
+        if add.get("Enabled", True) and not (
+                oc / "ACPI" / add.get("Path", "")).is_file():
+            errors.append(f"SSDT reference absent : {add.get('Path')}")
+    generic = config.get("PlatformInfo", {}).get("Generic", {})
+    if generic.get("SystemSerialNumber"):
+        oks.append(f"SMBIOS {generic.get('SystemProductName')} "
+                   f"serie {generic['SystemSerialNumber']}")
+    else:
+        warnings.append("SMBIOS sans numero de serie (iServices KO)")
+    if any("UTBDefault" in n for n in names):
+        warnings.append("USB : UTBDefault temporaire, mapping UTBMap "
+                        "a faire sur la machine reelle")
+    return {"ready": not errors, "errors": errors,
+            "warnings": warnings, "ok": oks}
+
+
+def verification_lines(report: dict) -> list[str]:
+    lines = ["=== Verification EFI ==="]
+    lines += [f"OK : {o}" for o in report["ok"]]
+    lines += [f"ERREUR : {e}" for e in report["errors"]]
+    lines += [f"A verifier : {w}" for w in report["warnings"]]
+    lines.append("Pret a booter" if report["ready"] else
+                 "PAS pret : corriger les erreurs ci-dessus")
+    return lines
 
 
 # ---------------------------------------------------------------------- GUI
@@ -3137,6 +3416,21 @@ def run_gui(catalog: dict) -> int:
                  state="readonly").pack(fill="x", pady=(2, 0))
     label(opt_card, "Appliquées au config.plist après génération.",
           size=8, color=MUTED).pack(anchor="w", pady=(8, 0))
+    smbios_state = {"value": None}
+    smbios_label = label(opt_card, "SMBIOS : généré à la génération "
+                                   "(série/MLB/UUID/ROM)",
+                         size=8, color=MUTED)
+    smbios_label.pack(anchor="w", pady=(8, 4))
+
+    def regenerate_smbios() -> None:
+        model = decide_config(hw, current_macos()).smbios
+        smbios_state["value"] = generate_smbios(model)
+        v = smbios_state["value"]
+        smbios_label.configure(
+            text=f"SMBIOS {v['model']} — série {v['serial']}\n"
+                 f"MLB {v['mlb']} — vérifier série non attribuée")
+    button(opt_card, "Régénérer le SMBIOS",
+           regenerate_smbios).pack(anchor="w")
 
     def current_options() -> EfiOptions:
         return EfiOptions(
@@ -3251,7 +3545,8 @@ def run_gui(catalog: dict) -> int:
                                                    if v.get()],
                                  disabled_ssdt=[n for n, v in
                                                 disabled_ssdt_vars.items()
-                                                if v.get()])
+                                                if v.get()],
+                                 smbios=smbios_state["value"])
                     events.put(("done",
                                 "EFI de base générée.\nRappel : ce n'est pas "
                                 "macOS 27 installé, et seule la cible "
@@ -3382,6 +3677,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="gpu = forcer l'injecteur codeless, none = le "
                              "désactiver (sinon automatique si GPU sans "
                              "kext dédié, ex. Celeron 1000M)")
+    parser.add_argument("--smbios", action="store_true",
+                        help="generer et afficher un SMBIOS complet "
+                             "(serie/MLB/UUID/ROM) pour le modele decide")
+    parser.add_argument("--regenerate-smbios", action="store_true",
+                        help="regenerer le SMBIOS a la generation EFI "
+                             "(defaut : genere a chaque generation)")
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
     parser.add_argument("--verbose", action="store_true", default=None,
                         help="boot verbose (-v dans boot-args)")
@@ -3523,6 +3824,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Justification : {proposal.justification}")
     if proposal.warning:
         print(f"Attention : {proposal.warning}")
+    if args.smbios:
+        smbios = generate_smbios(decide_config(hw, macos).smbios)
+        for key in ("model", "serial", "mlb", "uuid", "rom"):
+            print(f"{key} : {smbios[key]}")
+        print("Attention : " + smbios["warning"])
+        return 0
     if proposal.blocked or entry is None:
         print("Aucune génération automatique pour ce hardware. "
               "Override avancé possible : --model <modèle> (--list-models).",

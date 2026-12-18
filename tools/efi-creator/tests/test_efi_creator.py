@@ -647,7 +647,7 @@ class TestKextsAutomatiques(unittest.TestCase):
                gpus=["Intel(R) HD Graphics"], audio_devices=[],
                network_devices=[])
         decisions = ec.decide_kexts(h, ec.find_macos("15.7"))
-        injector = [d for d in decisions if d.injector]
+        injector = [d for d in decisions if d.injector == "celeron-1000m"]
         self.assertEqual(len(injector), 1)
         self.assertEqual(injector[0].name, "PTechIntelHDInjector")
         self.assertIn("automatique", injector[0].reason)
@@ -1032,3 +1032,86 @@ class TestDriversAcpiAutomatiques(unittest.TestCase):
         self.assertEqual(parsed.chassis_types, [10])
         self.assertTrue(ec._is_laptop(parsed))
         self.assertIsNotNone(ec._ps2_input(parsed))
+
+
+class TestCompletHackintosh(unittest.TestCase):
+    def test_smbios_genere(self):
+        import random
+        a = ec.generate_smbios("MacBookPro9,2", rng=random.Random(1))
+        b = ec.generate_smbios("MacBookPro9,2", rng=random.Random(2))
+        self.assertEqual(len(a["serial"]), 12)
+        self.assertTrue(a["serial"].endswith("DTY3"))
+        self.assertEqual(len(a["mlb"]), 17)
+        self.assertNotEqual(a["serial"], b["serial"])
+        self.assertEqual(len(bytes.fromhex(a["rom"])), 6)
+        self.assertIn("checkcoverage", a["warning"])
+
+    def test_kexts_complement_intel_portable(self):
+        h = hw(cpu="Intel(R) Core(TM) i5-8250U",
+               gpus=["Intel(R) UHD Graphics 620"],
+               audio_devices=["Realtek Audio"],
+               network_devices=["Intel(R) Wireless-AC 8265"],
+               chassis_types=[10])
+        names = [d.name for d in ec.decide_kexts(h, ec.find_macos("15.7"))]
+        for expected in ("NVMeFix", "CPUFriend", "CPUFriendDataProvider",
+                         "SMCProcessor", "BrightnessKeys",
+                         "IntelBluetoothFirmware", "IntelBTPatcher",
+                         "BlueToolFixup", "USBToolBox", "UTBDefault"):
+            self.assertIn(expected, names)
+        self.assertNotIn("SMCSuperIO", names)  # portable
+
+    def test_kexts_complement_amd_desktop(self):
+        h = hw(cpu="AMD Ryzen 5 5600", gpus=["AMD Radeon RX 6600"],
+               audio_devices=[], network_devices=[], chassis_types=[3])
+        names = [d.name for d in ec.decide_kexts(h, ec.find_macos("15.7"))]
+        self.assertIn("SMCSuperIO", names)
+        self.assertIn("NVMeFix", names)
+        self.assertNotIn("CPUFriend", names)
+        self.assertNotIn("BrightnessKeys", names)
+        self.assertNotIn("IntelBluetoothFirmware", names)
+
+    def test_verification_efi(self):
+        import plistlib
+        with tempfile.TemporaryDirectory() as tmp:
+            esp = Path(tmp)
+            oc = esp / "EFI" / "OC"
+            (esp / "EFI" / "BOOT").mkdir(parents=True)
+            (esp / "EFI" / "BOOT" / "BOOTx64.efi").write_bytes(b"MZ")
+            (oc / "Drivers").mkdir(parents=True)
+            (oc / "OpenCore.efi").write_bytes(b"MZ")
+            (oc / "Drivers" / "OpenRuntime.efi").write_bytes(b"MZ")
+            for name in ("Lilu", "VirtualSMC"):
+                bundle = oc / "Kexts" / f"{name}.kext" / "Contents"
+                bundle.mkdir(parents=True)
+                with (bundle / "Info.plist").open("wb") as fh:
+                    plistlib.dump({"CFBundleName": name}, fh)
+            config = {
+                "UEFI": {"Drivers": [{"Path": "OpenRuntime.efi"}]},
+                "Kernel": {"Add": [
+                    {"BundlePath": "Lilu.kext", "Enabled": True},
+                    {"BundlePath": "VirtualSMC.kext", "Enabled": True},
+                    {"BundlePath": "Absent.kext", "Enabled": True}]},
+                "ACPI": {"Add": []},
+                "PlatformInfo": {"Generic": {}},
+            }
+            with (oc / "config.plist").open("wb") as fh:
+                plistlib.dump(config, fh)
+            report = ec.verify_efi(esp)
+            self.assertFalse(report["ready"])
+            self.assertTrue(any("Absent" in e for e in report["errors"]))
+            ec.apply_smbios(esp, ec.generate_smbios("iMac19,1"),
+                            log=lambda *a: None)
+            config["Kernel"]["Add"] = config["Kernel"]["Add"][:2]
+            with (oc / "config.plist").open("rb") as fh:
+                config = plistlib.load(fh)
+            config["Kernel"]["Add"] = config["Kernel"]["Add"][:2]
+            with (oc / "config.plist").open("wb") as fh:
+                plistlib.dump(config, fh)
+            report = ec.verify_efi(esp)
+            self.assertTrue(report["ready"], report)
+
+    def test_cpufriend_data_codeless(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = ec.make_cpufriend_data(Path(tmp), log=lambda *a: None)
+            self.assertTrue((bundle / "Contents" / "Info.plist").is_file())
+            self.assertFalse((bundle / "Contents" / "MacOS").exists())

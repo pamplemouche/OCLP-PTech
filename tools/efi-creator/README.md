@@ -244,3 +244,27 @@ Intel natif), 27.2.1 Golden Gate (expérimental, route hao).
   matcher un driver existant ; il ne crée ni accélération ni
   Metal (absent matériellement sur ce GPU). Patch framebuffer
   peut être nécessaire, cible réaliste Ventura/Sequoia via OCLP.
+
+## Complément hackintosh complet
+
+- **SMBIOS généré** (type GenSMBIOS) : série au format Apple par modèle,
+  MLB, SystemUUID, ROM, écrits dans `PlatformInfo.Generic` à chaque
+  génération ; bouton « Régénérer le SMBIOS » dans la GUI,
+  `--smbios` / `--regenerate-smbios` en CLI. Série aléatoire, jamais
+  copiée d'un vrai Mac : vérifier qu'elle n'est pas attribuée
+  (checkcoverage.apple.com) avant iServices.
+- **USB** : USBToolBox 1.2.0 + UTBDefault installés pour démarrer ;
+  mapping UTBMap maison requis ensuite (outil USBToolBox sous Windows,
+  limite 15 ports), avertissement explicite dans l'app et la vérification.
+- **Bluetooth Intel** : IntelBluetoothFirmware + IntelBTPatcher 2.4.0 +
+  BlueToolFixup 2.7.2 si carte Intel détectée.
+- **Plugins** : NVMeFix 1.1.3, CPUFriend 1.3.0 + data provider basique
+  généré (Intel), SMCProcessor/SMCSuperIO (plugins VirtualSMC),
+  BrightnessKeys 1.0.3 (portable).
+- **Config** : DeviceProperties iGPU (ig-platform-id par génération) et
+  audio layout-id, Misc.Security Vault/SecureBootModel/ScanPolicy
+  cohérents. Pas de renames ACPI génériques risqués sans DSDT réelle.
+- **Vérification finale** : contrôle interne type ocvalidate (BOOT,
+  drivers/kexts/SSDT référencés présents, Lilu premier, SMBIOS),
+  rapport « prêt à booter / points à vérifier » dans le journal et
+  `verification.txt`.
