@@ -155,6 +155,8 @@ MODES = {
          "action": "Download / Resume"}},
 }
 DEFAULT_MODE = "preinst"
+DUAL_BOOT = {"label": "Double boot picker : OCLP Classic / PTech",
+ "desc": "Premier picker OpenCore, puis choix OCLP Classic (Sequoia) ou PTech Golden Gate, chacun son OpenCore séparé. Sauvegarde EFI et rollback avant toute écriture, confirmation explicite du volume ESP."}
 
 def mode_info(mode, lang="fr"):
     mode = mode if mode in MODES else DEFAULT_MODE
@@ -234,6 +236,7 @@ def build_plan(model: str | None, lang: str = "fr",
         # La restauration efface un disque : jamais sans confirmation
         # explicite de l'identifiant du disque, hors de cette fenêtre.
         "requires_explicit_disk_confirmation": True,
+        "dual_boot": dict(DUAL_BOOT),
         "classic_installer": False,
     }
 
@@ -695,6 +698,9 @@ class GoldenGateFrame:
             style=wx.TE_MULTILINE | wx.TE_READONLY)
         y += 118
 
+        self.dual_boot_box = wx.CheckBox(self.frame, label=DUAL_BOOT["label"], pos=(20, y), size=(420, 24))
+        self.dual_boot_box.Bind(wx.EVT_CHECKBOX, lambda _e: self._log(DUAL_BOOT["desc"]))
+        y += 28
         self.download_btn = wx.Button(
             self.frame, label=mode_info(self.mode, self.lang)["action"],
             pos=(20, y), size=(205, 30))
