@@ -108,11 +108,19 @@ def install(esp_root: Path, built: Path, backup_dir: Path,
             f"confirmation requise: taper exactement '{CONFIRM} {esp_root.name}'")
     if not verify_tree(built)["ok"]:
         raise RuntimeError("arbre construit non vérifié, installation refusée")
-    backup = backup_esp(esp_root, backup_dir)
-    # OCLP Classic d'abord copié tel quel, jamais modifié ensuite.
+    # Toutes les préconditions AVANT la sauvegarde : un refus ne doit
+    # pas laisser un EFI-backup qui bloquerait la tentative suivante.
     for sub in ("OCLP", "PTech"):
         if (esp_root / "EFI" / sub).exists():
             raise FileExistsError(f"EFI/{sub} existe déjà sur l'ESP, refus")
+    if not (esp_root / "EFI/OC").is_dir():
+        raise FileNotFoundError("EFI/OC existant introuvable sur l'ESP, refus")
+    if (Path(backup_dir) / "EFI-backup").exists():
+        raise FileExistsError(
+            f"sauvegarde déjà présente: {Path(backup_dir) / 'EFI-backup'}")
+    backup = backup_esp(esp_root, backup_dir)
+    # OCLP Classic d'abord copié tel quel, jamais modifié ensuite.
+    for sub in ("OCLP", "PTech"):
         shutil.copytree(built / "EFI" / sub, esp_root / "EFI" / sub)
     shutil.copytree(built / "EFI/OC", esp_root / "EFI/OC-picker-new")
     shutil.rmtree(esp_root / "EFI/OC")

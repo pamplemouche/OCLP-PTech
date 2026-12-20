@@ -46,5 +46,14 @@ class DualBoot(unittest.TestCase):
         rb = dual_boot.rollback(esp, Path(self.tmp.name) / "bk", "ROLLBACK ESP")
         self.assertTrue(rb["classic_present"])
         self.assertFalse((esp / "EFI/PTech").exists())
+    def test_refused_install_leaves_no_backup(self):
+        # EFI/PTech déjà présent : refus AVANT sauvegarde, sinon le
+        # EFI-backup orphelin bloque toute nouvelle tentative.
+        esp = Path(self.tmp.name) / "ESP2"; fake_oc(esp / "EFI/OC", b"classic")
+        (esp / "EFI/PTech").mkdir(parents=True)
+        bk = Path(self.tmp.name) / "bk2"
+        with self.assertRaises(FileExistsError):
+            dual_boot.install(esp, self.built, bk, "DOUBLE-PICKER ESP2")
+        self.assertFalse((bk / "EFI-backup").exists())
 
 if __name__ == "__main__": unittest.main()
