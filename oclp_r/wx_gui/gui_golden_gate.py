@@ -261,12 +261,38 @@ def build_plan(model: str | None, lang: str = "fr",
 
 
 def detected_model(constants) -> str | None:
-    """Modèle depuis les constantes OCLP, sans supposer un attribut."""
-    for attr in ("custom_model", "real_model", "host_model", "model"):
-        value = getattr(constants, attr, None)
+    """Modèle réel depuis les constantes OCLP.
+
+    Dans OCLP-R, le modèle SMBIOS réel vit dans
+    ``constants.computer.real_model`` (pas au premier niveau) :
+    ne regarder que ``constants.real_model`` donnait « ? » sur un
+    vrai MacBookPro9,2. ``custom_model`` reste prioritaire quand
+    l'utilisateur a choisi explicitement un modèle cible.
+    """
+    computer = getattr(constants, "computer", None)
+    candidates = (
+        getattr(constants, "custom_model", None),
+        getattr(computer, "real_model", None),
+        getattr(constants, "real_model", None),
+        getattr(computer, "model", None),
+        getattr(constants, "host_model", None),
+        getattr(constants, "model", None),
+    )
+    for value in candidates:
         if value:
-            return str(value)
+            return str(value).strip()
     return None
+
+
+def window_size_for_display(display_width=1280, display_height=800):
+    """Taille fenêtre tenant sur un MacBookPro9,2 1280x800.
+
+    Contenu défilant + pied de boutons fixe : la fenêtre ne dépasse
+    jamais l'écran, même avec barre de menus et Dock.
+    """
+    width = max(420, min(560, int(display_width) - 40))
+    height = max(480, min(720, int(display_height) - 90))
+    return width, height
 
 # ------------------------------------------------------------------
 # Temps gagné: préflight instantané, reprise visible, téléchargements
@@ -509,7 +535,9 @@ def preflight(model, cache: Path = CACHE_DIR,
         or runner is not None else []
     checks.append({"name": "disque externe", "ok": bool(disks),
                    "blocking": False,
-                   "detail": ", ".join(disks) if disks else
+                   "detail": (disks[0][:72] + ("…" if len(disks[0]) > 72 else "")
+                              + (f" (+{len(disks)-1} autre(s))" if len(disks) > 1 else ""))
+                   if disks else
                    "aucun détecté (à brancher avant restauration)"})
     power = parse_pmset(_run(["pmset", "-g", "batt"], runner))
     checks.append({"name": "alimentation",
@@ -696,26 +724,41 @@ class GoldenGateFrame:
         self.plan = build_plan(detected_model(constants), lang=self.lang)
         logging.info("Golden Gate: %s", self.plan["decision"])
 
-        self.frame = wx.Dialog(parent, title=self.texts["title"], size=(460, 520))
+        display_w, display_h = wx.GetDisplaySize()
+        win_w, win_h = window_size_for_display(display_w, display_h)
+        self.frame = wx.Dialog(
+            parent, title=self.texts["title"], size=(win_w, win_h),
+            style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        self.frame.SetMinSize((420, 480))
+        # Contenu défilant : sur 1280x800 tout reste accessible,
+        # les boutons du pied restent toujours visibles.
+        panel = wx.ScrolledWindow(self.frame, style=wx.VSCROLL)
+        panel.SetScrollRate(0, 12)
+        footer = wx.Panel(self.frame)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(panel, 1, wx.EXPAND)
+        root.Add(footer, 0, wx.EXPAND)
+        self.frame.SetSizer(root)
+        content_w = win_w - 40
         y = 8
-        title = wx.StaticText(self.frame, label=self.texts["title"], pos=(-1, y))
+        title = wx.StaticText(panel, label=self.texts["title"], pos=(-1, y))
         title.SetFont(gui_support.font_factory(17, wx.FONTWEIGHT_BOLD))
         title.Centre(wx.HORIZONTAL)
         y += title.GetSize()[1] + 8
 
-        headline = wx.StaticText(self.frame, label=self.texts["headline"], pos=(-1, y))
+        headline = wx.StaticText(panel, label=self.texts["headline"], pos=(-1, y))
         headline.SetFont(gui_support.font_factory(13, wx.FONTWEIGHT_BOLD))
         headline.Centre(wx.HORIZONTAL)
         y += headline.GetSize()[1] + 6
 
-        body = wx.StaticText(self.frame, label=self.texts["body"], pos=(20, y),
+        body = wx.StaticText(panel, label=self.texts["body"], pos=(20, y),
                              size=(420, -1))
         body.Wrap(420)
         y += body.GetSize()[1] + 10
 
         decision = self.plan["decision"]
         model_label = wx.StaticText(
-            self.frame,
+            panel,
             label=f"{decision['model'] or '?'} — {self.plan['status_text']}",
             pos=(20, y), size=(420, -1))
         model_label.Wrap(420)
@@ -723,7 +766,7 @@ class GoldenGateFrame:
 
         self.mode = DEFAULT_MODE
         self.mode_radio = wx.RadioBox(
-            self.frame, label="Parcours Golden Gate",
+            panel, label="Parcours Golden Gate",
             choices=[mode_info(m, self.lang)["label"] for m in MODES],
             pos=(20, y), size=(420, -1), majorDimension=1,
             style=wx.RA_SPECIFY_COLS)
@@ -731,20 +774,20 @@ class GoldenGateFrame:
         self.mode_radio.Bind(wx.EVT_RADIOBOX, self.on_mode)
         y += self.mode_radio.GetSize()[1] + 4
         self.mode_desc = wx.StaticText(
-            self.frame, label=mode_info(self.mode, self.lang)["desc"],
+            panel, label=mode_info(self.mode, self.lang)["desc"],
             pos=(20, y), size=(420, -1))
         self.mode_desc.Wrap(420)
         y += self.mode_desc.GetSize()[1] + 8
         self.step_labels = []
         for i, step in enumerate(mode_info(self.mode, self.lang)["steps"], 1):
-            line = wx.StaticText(self.frame, label=f"{i}. {step}",
+            line = wx.StaticText(panel, label=f"{i}. {step}",
                                  pos=(30, y), size=(410, -1))
             line.Wrap(410)
             self.step_labels.append(line)
             y += line.GetSize()[1] + 3
         y += 7
         for warning in self.texts["warnings"]:
-            line = wx.StaticText(self.frame, label=f"⚠ {warning}",
+            line = wx.StaticText(panel, label=f"⚠ {warning}",
                                  pos=(20, y), size=(420, -1))
             line.Wrap(420)
             y += line.GetSize()[1] + 3
@@ -759,26 +802,26 @@ class GoldenGateFrame:
         self.cache_dir = self.cache_info["path"]
         checks = preflight(decision["model"], cache=self.cache_dir,
                            cache_source=self.cache_info["source"])
-        head = wx.StaticText(self.frame, label=self.texts["preflight"],
+        head = wx.StaticText(panel, label=self.texts["preflight"],
                              pos=(20, y))
         head.SetFont(gui_support.font_factory(12, wx.FONTWEIGHT_BOLD))
         y += head.GetSize()[1] + 4
         for check in checks:
             mark = "✓" if check["ok"] else "⚠"
             line = wx.StaticText(
-                self.frame,
+                panel,
                 label=f"{mark} {check['name']} : {check['detail']}",
                 pos=(30, y), size=(410, -1))
             line.Wrap(410)
             y += line.GetSize()[1] + 2
         state = session_state(self.cache_dir)
         y += 6
-        self.gauge = wx.Gauge(self.frame, range=1000, pos=(20, y),
+        self.gauge = wx.Gauge(panel, range=1000, pos=(20, y),
                               size=(420, 18))
         self.gauge.SetValue(int(state["percent"] * 10))
         y += 22
         self.status = wx.StaticText(
-            self.frame,
+            panel,
             label=f"{state['percent']:.0f} % — reste "
                   f"{format_bytes(state['remaining'])} "
                   f"(~{format_eta(state['eta_seconds'])} "
@@ -788,40 +831,44 @@ class GoldenGateFrame:
         self.status.Wrap(420)
         y += self.status.GetSize()[1] + 6
         self.log_box = wx.TextCtrl(
-            self.frame, pos=(20, y), size=(420, 110),
+            panel, pos=(20, y), size=(420, 64),
             style=wx.TE_MULTILINE | wx.TE_READONLY)
-        y += 118
+        y += 72
 
-        self.dual_boot_box = wx.CheckBox(self.frame, label=DUAL_BOOT["label"], pos=(20, y), size=(420, 24))
+        self.dual_boot_box = wx.CheckBox(panel, label=DUAL_BOOT["label"], pos=(20, y), size=(420, 24))
         self.dual_boot_box.Bind(wx.EVT_CHECKBOX, lambda _e: self._log(DUAL_BOOT["desc"]))
         y += 28
-        self.allow_internal_box = wx.CheckBox(self.frame, label=ALLOW_INTERNAL["label"], pos=(20, y), size=(420, 24))
+        self.allow_internal_box = wx.CheckBox(panel, label=ALLOW_INTERNAL["label"], pos=(20, y), size=(420, 24))
         self.allow_internal_box.Bind(wx.EVT_CHECKBOX, self.on_allow_internal)
         y += 28
+        fy = 8
         self.download_btn = wx.Button(
-            self.frame, label=mode_info(self.mode, self.lang)["action"],
-            pos=(20, y), size=(205, 30))
+            footer, label=mode_info(self.mode, self.lang)["action"],
+            pos=(20, fy), size=(205, 30))
         self.download_btn.Bind(wx.EVT_BUTTON, self.on_download)
         self.download_btn.Enable(bool(decision["known"]))
         self.pause_btn = wx.Button(
-            self.frame, label=self.texts["pause"],
-            pos=(235, y), size=(205, 30))
+            footer, label=self.texts["pause"],
+            pos=(235, fy), size=(205, 30))
         self.pause_btn.Bind(wx.EVT_BUTTON, self.on_pause)
         self.pause_btn.Enable(False)
-        y += 38
-        overlay_btn = wx.Button(self.frame, label="Installeur Golden Gate (plein écran)", pos=(20, y), size=(420, 30))
+        fy += 38
+        overlay_btn = wx.Button(footer, label="Installeur Golden Gate (plein écran)", pos=(20, fy), size=(420, 30))
         overlay_btn.Bind(wx.EVT_BUTTON, self.on_overlay)
-        y += 38
-        start = wx.Button(self.frame, label=self.texts["start"],
-                          pos=(20, y), size=(205, 30))
+        fy += 38
+        start = wx.Button(footer, label=self.texts["start"],
+                          pos=(20, fy), size=(205, 30))
         start.Bind(wx.EVT_BUTTON, self.on_start)
         # Sans cible connue, on explique mais on ne lance rien.
         start.Enable(bool(decision["known"]))
-        close = wx.Button(self.frame, label=self.texts["close"],
-                          pos=(235, y), size=(205, 30))
+        close = wx.Button(footer, label=self.texts["close"],
+                          pos=(235, fy), size=(205, 30))
         close.Bind(wx.EVT_BUTTON, self.on_close)
 
-        self.frame.SetSize((-1, y + 80))
+        footer.SetMinSize((-1, fy + 42))
+        panel.SetVirtualSize((content_w, y + 16))
+        self.frame.Layout()
+        self.frame.Centre()
         self.frame.ShowWindowModal()
 
     # -- téléchargements: cache uniquement, thread + CallAfter -------

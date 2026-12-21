@@ -39,6 +39,25 @@ class GoldenGateLogicTests(unittest.TestCase):
         self.assertEqual(gg.detected_model(C()), "MacBookPro9,2")
         self.assertIsNone(gg.detected_model(object()))
 
+    def test_detected_model_real_mac_nested_computer(self):
+        # Vrai MacBookPro9,2 : custom_model None, modèle réel imbriqué
+        # dans constants.computer.real_model (bug « ? aucune cible »).
+        class Computer: real_model = "MacBookPro9,2"
+        class C:
+            custom_model = None
+            computer = Computer()
+        self.assertEqual(gg.detected_model(C()), "MacBookPro9,2")
+        self.assertTrue(gg.decide_target(gg.detected_model(C()))["known"])
+
+    def test_window_fits_1280x800_and_scrolls(self):
+        w, h = gg.window_size_for_display(1280, 800)
+        self.assertLessEqual(w, 1240)
+        self.assertLessEqual(h, 710)
+        src = Path(gg.__file__).read_text()
+        self.assertIn("wx.ScrolledWindow", src)
+        self.assertIn("wx.RESIZE_BORDER", src)
+        self.assertIn("footer = wx.Panel", src)  # boutons toujours visibles
+
 
 if __name__ == "__main__":
     unittest.main()
