@@ -211,6 +211,17 @@ def decide_target(model: str | None, golden_dir: Path = GOLDEN_DIR) -> dict:
     return {"model": model, "target": None, "status": "unknown", "known": False}
 
 
+def _overlay_plan(mode):
+    try:
+        from .gui_installer_overlay import overlay_plan
+    except Exception:
+        import importlib.util
+        spec=importlib.util.spec_from_file_location(
+            "gui_installer_overlay", Path(__file__).with_name("gui_installer_overlay.py"))
+        mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+        overlay_plan=mod.overlay_plan
+    return overlay_plan(mode, paths=[CACHE_DIR] if "CACHE_DIR" in globals() else [])
+
 def build_plan(model: str | None, lang: str = "fr",
                golden_dir: Path = GOLDEN_DIR, mode: str = DEFAULT_MODE) -> dict:
     """Plan de configuration affiché à l'utilisateur (aucune action)."""
@@ -238,6 +249,7 @@ def build_plan(model: str | None, lang: str = "fr",
         "requires_explicit_disk_confirmation": True,
         "dual_boot": dict(DUAL_BOOT),
         "classic_installer": False,
+        "installer_overlay": _overlay_plan(mode),
     }
 
 
@@ -712,6 +724,9 @@ class GoldenGateFrame:
         self.pause_btn.Bind(wx.EVT_BUTTON, self.on_pause)
         self.pause_btn.Enable(False)
         y += 38
+        overlay_btn = wx.Button(self.frame, label="Installeur Golden Gate (plein écran)", pos=(20, y), size=(420, 30))
+        overlay_btn.Bind(wx.EVT_BUTTON, self.on_overlay)
+        y += 38
         start = wx.Button(self.frame, label=self.texts["start"],
                           pos=(20, y), size=(205, 30))
         start.Bind(wx.EVT_BUTTON, self.on_start)
@@ -737,6 +752,10 @@ class GoldenGateFrame:
                 f"{format_bytes(done)}/{format_bytes(total)} · "
                 f"{format_bytes(speed)}/s · reste {format_eta(eta)}")
         wx.CallAfter(update)
+
+    def on_overlay(self, _event):
+        from .gui_installer_overlay import open_installer_overlay
+        open_installer_overlay(self.frame, mode=getattr(self, "mode", DEFAULT_MODE), paths=[CACHE_DIR])
 
     def on_mode(self, _event):
         self.mode = list(MODES)[self.mode_radio.GetSelection()]
