@@ -23,8 +23,15 @@ class RoutePayloadDiskImage:
         self.constants: constants.Constants = global_constants
         self.trans = TranslateLanguage(self.constants).reroute_payloads()
 
-
-        self._setup_tmp_disk_image()
+        try:
+            self._setup_tmp_disk_image()
+        except subprocess_wrapper.PrivilegedHelperMissingError as error:
+            # Startup call site: mounting payloads.dmg needs the helper,
+            # but its absence (DMG install) must not kill the GUI.
+            logging.warning(
+                "Helper privilégié absent au démarrage, payloads non "
+                f"montés, GUI sans actions privilégiées : {error}"
+            )
 
 
     def _setup_tmp_disk_image(self) -> None:
@@ -86,13 +93,16 @@ class RoutePayloadDiskImage:
                         if "shadow-path" in image:
                             if self.temp_dir.name in image["shadow-path"]:
                                 logging.info(self.trans["Unmounting personal {0}"].format(variant))
-                                subprocess_wrapper.run_as_root(
-                                    ["/usr/bin/hdiutil", "detach", image["system-entities"][0]["dev-entry"], "-force"],
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-                                )
+                                self._detach(image["system-entities"][0]["dev-entry"])
                     else:
                         logging.info(f"Unmounting {variant} at: {image['system-entities'][0]['dev-entry']}")
-                        subprocess_wrapper.run_as_root(
-                            ["/usr/bin/hdiutil", "detach", image["system-entities"][0]["dev-entry"], "-force"],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-                        )
+                        self._detach(image["system-entities"][0]["dev-entry"])
+
+    def _detach(self, dev_entry: str) -> None:
+        try:
+            subprocess_wrapper.run_as_root(
+                ["/usr/bin/hdiutil", "detach", dev_entry, "-force"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+            )
+        except subprocess_wrapper.PrivilegedHelperMissingError as error:
+            logging.warning(f"Helper privilégié absent, démontage ignoré : {error}")

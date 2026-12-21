@@ -18,6 +18,7 @@ from .. import constants
 
 from ..support import (
     global_settings,
+    subprocess_wrapper,
     updates
 )
 from ..datasets import (
@@ -54,9 +55,17 @@ class MainFrame(wx.Frame):
 
         self.Centre()
         self.Show()
-        
 
-        self._preflight_checks()
+        try:
+            self._preflight_checks()
+        except subprocess_wrapper.PrivilegedHelperMissingError as error:
+            # Startup must not die because the privileged helper is absent
+            # (DMG install: helper only ships with the PKG). The window is
+            # already shown; log and continue without privileged actions.
+            logging.warning(
+                "Helper privilégié absent au démarrage, GUI sans actions "
+                f"privilégiées : {error}"
+            )
     
             
 
