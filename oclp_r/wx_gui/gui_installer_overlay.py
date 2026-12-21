@@ -85,6 +85,50 @@ def overlay_steps(mode="netinst", kernel27=False):
     return [{"label": a, "detail": b, "done": c} for a, b, c in steps]
 
 
+# Étapes précises uniquement : jamais « Téléchargement » tout court.
+PHASE_LABELS = {
+    "preflight": "Vérification du modèle Mac, de l’espace disque et de l’alimentation",
+    "download_ipsw": "Téléchargement de l’IPSW macOS 27.2.1 (kernel 26B131)",
+    "ipsw_27_0": "Téléchargement de l’IPSW macOS 27.2.1 (kernel 26B131)",
+    "download_installer": "Téléchargement d’InstallAssistant Tahoe 26.7.3",
+    "installer": "Téléchargement d’InstallAssistant Tahoe 26.7.3",
+    "download_kdk": "Téléchargement du KDK Tahoe 26.7.3",
+    "kdk": "Téléchargement du KDK Tahoe 26.7.3",
+    "download_oclp_support": "Téléchargement du support OCLP pour les root patches",
+    "oclp_support": "Téléchargement du support OCLP pour les root patches",
+    "download_opencore": "Téléchargement d’OpenCore 1.0.8",
+    "opencore": "Téléchargement d’OpenCore 1.0.8",
+    "verify_ipsw_sha256": "Vérification SHA-256 de l’IPSW macOS 27.2.1",
+    "verify_installer_sha256": "Vérification SHA-256 d’InstallAssistant Tahoe 26.7.3",
+    "verify_kdk_sha256": "Vérification SHA-256 du KDK Tahoe 26.7.3",
+    "extract_ipsw_kernel": "Extraction du kernel macOS 27 depuis l’IPSW",
+    "relink_kexts": "Relink des kexts Tahoe autour du kernel macOS 27 (kmutil)",
+    "build_image": "Construction de l’image système Golden Gate",
+    "restore_volume": "Restauration de l’image Golden Gate sur le volume cible",
+    "generate_efi": "Génération de l’EFI OpenCore PTech",
+    "install_efi": "Installation de l’EFI OpenCore PTech sur la partition EFI",
+    "dual_boot": "Installation du double boot picker OCLP Classic / PTech",
+    "reboot": "Redémarrage vers le boot picker PTech",
+}
+_GENERIC_PHASE = re.compile(
+    r"^(téléchargement|telechargement|download|construction|préparation|preparation|installation|restauration|vérification|verification|copie|traitement|chargement)(\s+(en cours|des pièces|des pieces|du fichier|de l’image|de l'image))?[.…]*$", re.I)
+
+def precise_phase_label(phase):
+    """Mappe une phase moteur vers un libellé FR précis.
+
+    Rejette les libellés génériques : l’utilisateur doit savoir quelle
+    pièce ou quelle action exacte est en cours.
+    """
+    raw = str(phase or "").strip()
+    if not raw:
+        return PHASE_LABELS["preflight"]
+    key = raw.lower().replace("-", "_").replace(" ", "_")
+    if key in PHASE_LABELS:
+        return PHASE_LABELS[key]
+    if _GENERIC_PHASE.match(raw):
+        raise ValueError(f"Étape trop générique refusée : {raw!r}")
+    return raw
+
 def format_eta(seconds):
     """Temps restant précis mm:ss (h:mm:ss au-delà d'une heure)."""
     if seconds is None:
@@ -102,7 +146,7 @@ def estimate_eta(remaining_bytes, rate_bps):
     return max(0.0, float(remaining_bytes) / float(rate_bps))
 
 def progress_state(done_bytes=None, total_bytes=None, rate_bps=None,
-                   phase_label="", phases=None):
+                   phase_label="", phases=None, phase=None):
     """Progression réelle, sans faux pourcentage.
 
     - Téléchargements : done/total octets mesurés + débit mesuré.
@@ -124,11 +168,22 @@ def progress_state(done_bytes=None, total_bytes=None, rate_bps=None,
                          for ph in phases)
             percent = round(100.0 * done_w / total_w, 1)
     eta = estimate_eta(remaining, rate_bps)
-    return {"phase_label": phase_label, "percent": percent,
+    step = precise_phase_label(phase or phase_label)
+    if percent is None:
+        percent_label = None
+        under = step
+    else:
+        shown = int(percent) if float(percent).is_integer() else percent
+        percent_label = f"{shown} %"
+        under = f"{step} — {percent_label}"
+    return {"phase_label": step, "percent": percent,
+            "percent_label": percent_label,
             "indeterminate": percent is None,
             "done_bytes": done_bytes, "total_bytes": total_bytes,
             "remaining_bytes": remaining, "rate_bps": rate_bps,
-            "eta_seconds": eta, "eta_label": format_eta(eta),
+            "eta_seconds": eta, "eta_label": format_eta(eta),  # interne, non affiché
+            "step_label": step,
+            "under_bar_label": under,
             "bar_color": "#0a84ff"}
 
 def target_disk_state(target_disk=None):
@@ -159,8 +214,8 @@ def installer_layout(width=1440, height=900):
             "icon": {"shape": "circle", "diameter": 132, "align": "center"},
             "title_align": "center", "disk_selection": False,
             "disk_icon": True,
-            "progress_bar": {"color": "#0a84ff", "height": 6,
-                             "eta_format": "mm:ss"},
+            "progress_bar": {"color": "#0a84ff", "height": 6},
+            "under_bar": "current_step_percent",
             "buttons": ["Annuler"], "steps_style": "phase_label"}
 
 def overlay_plan(mode="netinst", paths=(), target_disk=None, progress=None):
@@ -198,7 +253,7 @@ def draw_golden_gate_icon(dc, x, y, size, accent="#f5a623"):
     return {"icon": "golden-gate-bridge", "size": size}
 
 class InstallerOverlayFrame:
-    """Carré centré noir : icône, titre, disque nommé, barre bleue, ETA."""
+    """Carré centré noir : icône, titre, disque nommé, barre, étape."""
     def __init__(self, parent=None, mode="netinst", paths=(), lang="fr",
                  target_disk=None, progress=None, on_cancel=None):
         if wx is None:
@@ -236,7 +291,6 @@ class InstallerOverlayFrame:
         disk_name = self.plan["target_disk"]["name"] or "Disque cible"
         label("▣", 54, False, "#c7c7cc", 34)  # icône disque
         label(disk_name, 14, False, "white", 4)
-        self.phase_label = label("", 12, False, "#8e8e93", 26)
         # Barre bleue réelle : largeur proportionnelle, indéterminée si
         # le total est inconnu (aucun faux pourcentage affiché).
         self.bar_bg = wx.Panel(card, size=(520, 6))
@@ -244,7 +298,7 @@ class InstallerOverlayFrame:
         self.bar_fg = wx.Panel(self.bar_bg, size=(0, 6))
         self.bar_fg.SetBackgroundColour(wx.Colour(10, 132, 255))
         sizer.Add(self.bar_bg, 0, wx.ALIGN_CENTER | wx.TOP, 10)
-        self.eta_label = label("", 12, False, "#c7c7cc", 10)
+        self.phase_label = label("", 13, False, "#c7c7cc", 12)
         cancel = wx.Button(card, label="Annuler")
         cancel.Bind(wx.EVT_BUTTON, self._cancel)
         sizer.Add(cancel, 0, wx.ALIGN_CENTER | wx.TOP | wx.BOTTOM, 30)
@@ -263,8 +317,7 @@ class InstallerOverlayFrame:
         percent = progress["percent"]
         width = 0 if percent is None else round(520 * percent / 100.0)
         self.bar_fg.SetSize((width, 6))
-        self.phase_label.SetLabel(progress.get("phase_label") or "")
-        self.eta_label.SetLabel(progress["eta_label"])
+        self.phase_label.SetLabel(progress.get("under_bar_label") or progress.get("phase_label") or PHASE_LABELS["preflight"])
         return progress
     def _cancel(self, _event):
         if self.on_cancel:

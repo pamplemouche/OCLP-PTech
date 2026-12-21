@@ -51,9 +51,16 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(layout["progress_bar"]["color"],"#0a84ff")
         plan=ov.overlay_plan(target_disk={"id":"disk2","name":"Macintosh HD"},
                              progress={"done_bytes":25,"total_bytes":100,
-                                       "rate_bps":10,"phase_label":"Téléchargement"})
+                                       "rate_bps":10,"phase_label":"download_ipsw"})
         self.assertIn("Macintosh HD",plan["target_disk"]["install_text"])
         self.assertEqual(plan["progress"]["percent"],25.0)
+    def test_etape_sous_barre_pas_temps_restant(self):
+        st=ov.progress_state(done_bytes=25,total_bytes=100,rate_bps=10,phase_label="Téléchargement de l'IPSW macOS 27")
+        self.assertEqual(st["under_bar_label"],"Téléchargement de l'IPSW macOS 27 — 25 %")
+        self.assertEqual(st["step_label"],"Téléchargement de l'IPSW macOS 27")
+        self.assertNotIn("restantes",st["under_bar_label"])
+        self.assertIsNotNone(st["eta_seconds"])  # ETA interne conservé
+        self.assertEqual(ov.installer_layout()["under_bar"],"current_step_percent")
     def test_eta_precis_depuis_debit_reel(self):
         # 750 octets restants à 10 o/s = 75 s = 01:15
         st=ov.progress_state(done_bytes=250,total_bytes=1000,rate_bps=10)
@@ -63,7 +70,7 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(ov.format_eta(3661),"1:01:01 restantes")
         self.assertEqual(ov.format_eta(0),"00:00 restantes")
     def test_pas_de_faux_pourcentage(self):
-        inconnu=ov.progress_state(phase_label="Construction")
+        inconnu=ov.progress_state(phase_label="build_image")
         self.assertIsNone(inconnu["percent"])
         self.assertTrue(inconnu["indeterminate"])
         self.assertIsNone(inconnu["eta_seconds"])
@@ -77,6 +84,20 @@ class OverlayTests(unittest.TestCase):
         partiel=ov.progress_state(phases=[{"weight":1,"fraction":1.0},
                                           {"weight":1,"fraction":None}])
         self.assertIsNone(partiel["percent"])
+        self.assertEqual(inconnu["under_bar_label"],"Construction de l’image système Golden Gate")
+        self.assertNotIn("%",inconnu["under_bar_label"])
+        self.assertIsNone(inconnu["percent_label"])
+        quarante_deux=ov.progress_state(done_bytes=42,total_bytes=100,phase_label="download_installer")
+        self.assertEqual(quarante_deux["under_bar_label"],"Téléchargement d’InstallAssistant Tahoe 26.7.3 — 42 %")
+    def test_etapes_precises_et_rejet_generique(self):
+        cases={"download_ipsw":"IPSW macOS 27.2.1","installer":"InstallAssistant Tahoe","kdk":"KDK Tahoe","verify_kdk_sha256":"SHA-256 du KDK","relink_kexts":"kexts Tahoe","build_image":"image système Golden Gate","restore_volume":"volume cible","generate_efi":"EFI OpenCore PTech"}
+        for phase, expected in cases.items():
+            st=ov.progress_state(done_bytes=42,total_bytes=100,phase=phase)
+            self.assertIn(expected, st["under_bar_label"])
+            self.assertIn("42 %", st["under_bar_label"])
+        for generic in ("Téléchargement","Construction","Préparation…","Installation","Vérification"):
+            with self.assertRaises(ValueError):
+                ov.progress_state(phase_label=generic)
     def test_gui_plan_integration(self):
         plan=gg.build_plan("MacBookPro9,2", mode="netinst")
         self.assertTrue(plan["installer_overlay"]["fullscreen"])
