@@ -10,7 +10,7 @@ if not entry: sys.exit(f"No GUI entry found among {ENTRIES}")
 if entry.suffix==".command" and (ROOT/"oclp_r/__main__.py").exists(): entry=ROOT/"oclp_r/__main__.py"
 cmd=[sys.executable,"-m","PyInstaller","--noconfirm","--windowed","--name","OCLP-PTech",
 "--osx-bundle-identifier","com.pamplemouche.oclp-ptech",
-"--collect-all","wx","--collect-all","objc","--collect-all","Foundation","--collect-all","AppKit","--hidden-import","oclp_r.wx_gui.gui_golden_gate,oclp_r.wx_gui.gui_installer_overlay","--hidden-import","requests","--hidden-import","colorama","--hidden-import","termcolor","--hidden-import","markdown2","--hidden-import","applescript","--hidden-import","py_sip_xnu"]
+"--collect-all","wx","--collect-all","objc","--collect-all","Foundation","--collect-all","AppKit","--hidden-import","oclp_r.wx_gui.gui_golden_gate","--hidden-import","oclp_r.wx_gui.gui_installer_overlay","--hidden-import","requests","--hidden-import","colorama","--hidden-import","termcolor","--hidden-import","markdown2","--hidden-import","applescript","--hidden-import","py_sip_xnu"]
 for d in ["golden","payloads","oclp_r"]:
     if (ROOT/d).exists(): cmd += ["--add-data",f"{ROOT/d}:{d}"]
 for f in ["requirements.txt","payloads.dmg","Universal-Binaries.dmg","payloads/Icon/AppIcons/Assets.car"]:
