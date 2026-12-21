@@ -13,8 +13,52 @@ from .translate_language import TranslateLanguage
 
 OCLP_PRIVILEGED_HELPER = "/Library/PrivilegedHelperTools/com.hackdoc.oclp-r.privileged-helper"
 
-constants: Constants = Constants()
-trans = TranslateLanguage(constants).subprocess_wrapper()
+# Lazy: importing this module (via wx_gui) must never touch the system.
+# The privileged helper is optional at launch; it is only checked when a
+# privileged action actually runs (run_as_root). A missing helper used to
+# crash the GUI before any window appeared when the app was installed from
+# the DMG (helper only ships with the PKG).
+_constants = None
+_trans = None
+
+
+def _get_trans():
+    global _constants, _trans
+    if _trans is None:
+        _constants = Constants()
+        _trans = TranslateLanguage(_constants).subprocess_wrapper()
+    return _trans
+
+
+class _LazyTrans:
+    def __getitem__(self, key):
+        return _get_trans()[key]
+
+
+trans = _LazyTrans()
+
+
+class PrivilegedHelperMissingError(FileNotFoundError):
+    """Raised only when a privileged action needs the absent helper."""
+
+
+def helper_available(helper_path: str = OCLP_PRIVILEGED_HELPER) -> bool:
+    """True if the privileged helper is installed. Never raises."""
+    try:
+        return Path(helper_path).is_file()
+    except OSError:
+        return False
+
+
+def require_helper(helper_path: str = OCLP_PRIVILEGED_HELPER) -> str:
+    if not helper_available(helper_path):
+        raise PrivilegedHelperMissingError(
+            "Helper privilégié absent "
+            f"({helper_path}). L'application fonctionne sans lui ; "
+            "installez le PKG OCLP-PTech (mot de passe administrateur "
+            "une seule fois) pour activer les actions privilégiées."
+        )
+    return helper_path
 
 class PrivilegedHelperErrorCodes(enum.IntEnum):
     """
@@ -55,7 +99,9 @@ def run_as_root(*args, **kwargs) -> subprocess.CompletedProcess:
     if not Path(args[0][0]).exists():
         raise FileNotFoundError(trans["File not found: {0}"].format(args[0][0]))
 
-    return subprocess.run([OCLP_PRIVILEGED_HELPER] + [args[0][0]] + args[0][1:], **kwargs)
+    # Lazy helper check: only now, when a privileged action is requested.
+    helper = require_helper(kwargs.pop("helper_path", OCLP_PRIVILEGED_HELPER))
+    return subprocess.run([helper] + [args[0][0]] + list(args[0][1:]), **kwargs)
 
 
 def verify(process_result: subprocess.CompletedProcess) -> None:
