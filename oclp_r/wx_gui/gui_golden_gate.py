@@ -284,6 +284,68 @@ DOWNLOAD_PLAN = ("ipsw_27_0", "installer", "oclp_support", "kdk",
                  "opencore")
 
 
+def resolve_cache_dir(env=None, home=None,
+                      volumes_root=Path("/Volumes"),
+                      required=REQUIRED_WORKSPACE,
+                      usage=None, writable=None,
+                      same_device_ok=False):
+    """Choisit le cache sans terminal ni variable à taper.
+
+    Ordre : ``PTECH_CACHE`` explicite, cache maison déjà entamé
+    (ne jamais orpheliner une reprise), volume externe inscriptible
+    avec le plus d'espace libre au-dessus du requis, sinon maison.
+    Les volumes Time Machine et le volume de démarrage (lien
+    symbolique dans /Volumes, même device que le home) sont exclus.
+    Aucune écriture : simple lecture des volumes montés.
+    """
+    env = os.environ if env is None else env
+    home = Path.home() if home is None else Path(home)
+    usage = shutil.disk_usage if usage is None else usage
+    if writable is None:
+        def writable(path):
+            return os.access(path, os.W_OK)
+    explicit = env.get("PTECH_CACHE")
+    if explicit:
+        return {"path": Path(explicit), "source": "PTECH_CACHE",
+                "free": None}
+    home_cache = home / "PTech-GoldenGate-cache"
+    try:
+        if home_cache.is_dir() and any(home_cache.iterdir()):
+            return {"path": home_cache, "source": "reprise existante",
+                    "free": None}
+    except OSError:
+        pass
+    try:
+        home_dev = home.stat().st_dev
+    except OSError:
+        home_dev = None
+    best = None
+    try:
+        volumes = sorted(Path(volumes_root).iterdir())
+    except OSError:
+        volumes = []
+    for volume in volumes:
+        try:
+            if (volume.name.startswith(".") or volume.is_symlink()
+                    or not volume.is_dir() or not writable(volume)
+                    or (volume / "Backups.backupdb").exists()):
+                continue
+            if (not same_device_ok and home_dev is not None
+                    and volume.stat().st_dev == home_dev):
+                continue
+            free = usage(volume).free
+        except OSError:
+            continue
+        if free >= required and (best is None or free > best[1]):
+            best = (volume, free)
+    if best is not None:
+        return {"path": best[0] / "PTech-GoldenGate-cache",
+                "source": f"disque externe {best[0].name}",
+                "free": best[1]}
+    return {"path": home_cache, "source": "disque interne (défaut)",
+            "free": None}
+
+
 def format_bytes(n):
     if n is None:
         return "?"
@@ -411,7 +473,8 @@ def _run(cmd, runner):
 
 
 def preflight(model, cache: Path = CACHE_DIR,
-              golden_dir: Path = GOLDEN_DIR, runner=None) -> list:
+              golden_dir: Path = GOLDEN_DIR, runner=None,
+              cache_source=None) -> list:
     """Vérifications instantanées, sans réseau ni hash complet.
 
     runner(cmd)->str injectable pour les tests; par défaut subprocess
@@ -434,6 +497,13 @@ def preflight(model, cache: Path = CACHE_DIR,
                    "blocking": False,
                    "detail": f"{format_bytes(free)} libres, "
                              f"~{format_bytes(REQUIRED_WORKSPACE)} requis"})
+    checks.append({"name": "cache",
+                   "ok": cache_source is None
+                   or not cache_source.startswith("disque interne"),
+                   "blocking": False,
+                   "detail": f"{cache}"
+                             + (f" ({cache_source})" if cache_source
+                                else "")})
     disks = parse_diskutil_external(
         _run(["diskutil", "list"], runner)) if sys.platform == "darwin" \
         or runner is not None else []
@@ -683,7 +753,12 @@ class GoldenGateFrame:
         y += 10
         self.engine = None
         self._thread = None
-        checks = preflight(decision["model"])
+        # Cache décidé par l'app : HDD externe s'il est branché et
+        # assez grand, jamais le SSD système par surprise.
+        self.cache_info = resolve_cache_dir()
+        self.cache_dir = self.cache_info["path"]
+        checks = preflight(decision["model"], cache=self.cache_dir,
+                           cache_source=self.cache_info["source"])
         head = wx.StaticText(self.frame, label=self.texts["preflight"],
                              pos=(20, y))
         head.SetFont(gui_support.font_factory(12, wx.FONTWEIGHT_BOLD))
@@ -696,7 +771,7 @@ class GoldenGateFrame:
                 pos=(30, y), size=(410, -1))
             line.Wrap(410)
             y += line.GetSize()[1] + 2
-        state = session_state()
+        state = session_state(self.cache_dir)
         y += 6
         self.gauge = wx.Gauge(self.frame, range=1000, pos=(20, y),
                               size=(420, 18))
@@ -765,7 +840,7 @@ class GoldenGateFrame:
 
     def on_overlay(self, _event):
         from .gui_installer_overlay import open_installer_overlay
-        open_installer_overlay(self.frame, mode=getattr(self, "mode", DEFAULT_MODE), paths=[CACHE_DIR])
+        open_installer_overlay(self.frame, mode=getattr(self, "mode", DEFAULT_MODE), paths=[getattr(self, "cache_dir", CACHE_DIR)])
 
     def on_allow_internal(self, _event):
         enabled = self.allow_internal_box.IsChecked()
@@ -799,7 +874,10 @@ class GoldenGateFrame:
         if self._thread and self._thread.is_alive():
             return
         self.constants.golden_gate_experimental = True
-        self.engine = DownloadEngine(log=self._log,
+        self._log(f"Cache : {self.cache_dir} "
+                  f"({self.cache_info['source']})")
+        self.engine = DownloadEngine(cache=self.cache_dir,
+                                     log=self._log,
                                      progress=self._progress)
         self.download_btn.Enable(False)
         self.pause_btn.Enable(True)

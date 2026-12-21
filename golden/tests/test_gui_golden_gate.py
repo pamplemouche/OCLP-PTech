@@ -183,3 +183,59 @@ class AllowInternalTests(unittest.TestCase):
         self.assertTrue(any("EFFACER" in s for s in on["steps"]))
         self.assertTrue(on["requires_explicit_disk_confirmation"])
         self.assertIn("--allow-internal", on["netinst_restore_command"])
+
+
+class CacheChoiceTests(unittest.TestCase):
+    def _usage(self, frees):
+        from collections import namedtuple
+        Usage = namedtuple("Usage", "total used free")
+        return lambda path: Usage(0, 0, frees[Path(path).name])
+
+    def test_external_hdd_chosen_without_env_var(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            root, home = Path(d) / "Volumes", Path(d) / "home"
+            (root / "HDD-externe").mkdir(parents=True)
+            (root / "Petite-cle").mkdir()
+            (root / "TimeMachine").mkdir()
+            (root / "TimeMachine" / "Backups.backupdb").mkdir()
+            home.mkdir()
+            got = gg.resolve_cache_dir(
+                env={}, home=home, volumes_root=root,
+                required=100, same_device_ok=True,
+                usage=self._usage({"HDD-externe": 200,
+                                   "Petite-cle": 50,
+                                   "TimeMachine": 999}))
+            self.assertEqual(got["path"],
+                             root / "HDD-externe"
+                             / "PTech-GoldenGate-cache")
+            self.assertIn("externe", got["source"])
+
+    def test_env_override_and_home_fallback(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d) / "home"; home.mkdir()
+            got = gg.resolve_cache_dir(
+                env={"PTECH_CACHE": "/Volumes/X/cache"}, home=home,
+                volumes_root=Path(d) / "absent")
+            self.assertEqual(str(got["path"]), "/Volumes/X/cache")
+            got = gg.resolve_cache_dir(
+                env={}, home=home, volumes_root=Path(d) / "absent")
+            self.assertEqual(got["path"],
+                             home / "PTech-GoldenGate-cache")
+            self.assertIn("interne", got["source"])
+
+    def test_existing_partial_cache_never_orphaned(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            root, home = Path(d) / "Volumes", Path(d) / "home"
+            (root / "HDD").mkdir(parents=True)
+            cache = home / "PTech-GoldenGate-cache"
+            cache.mkdir(parents=True)
+            (cache / "x.part.json").write_text("{}")
+            got = gg.resolve_cache_dir(
+                env={}, home=home, volumes_root=root, required=1,
+                same_device_ok=True,
+                usage=self._usage({"HDD": 10 ** 12}))
+            self.assertEqual(got["path"], cache)
+            self.assertIn("reprise", got["source"])
