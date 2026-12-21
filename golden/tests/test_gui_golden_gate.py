@@ -168,3 +168,18 @@ class ModeChoiceTests(unittest.TestCase):
                          "preinst")
         self.assertEqual(gg.mode_info("netinst")["action"],
                          "Préparer la clé netinst")
+
+
+class AllowInternalTests(unittest.TestCase):
+    def test_allow_internal_visible_plan_and_command(self):
+        off = gg.build_plan("MacBookPro9,2", mode="netinst")
+        on = gg.build_plan("MacBookPro9,2", mode="netinst", allow_internal=True)
+        self.assertFalse(off["allow_internal"]["enabled"])
+        self.assertNotIn("--allow-internal", off["mode_command"])
+        self.assertTrue(on["allow_internal"]["enabled"])
+        self.assertIn("--allow-internal", on["mode_command"])
+        self.assertIn("partition interne", on["allow_internal"]["label"])
+        self.assertTrue(any("diskXsY" in w for w in on["warnings"]))
+        self.assertTrue(any("EFFACER" in s for s in on["steps"]))
+        self.assertTrue(on["requires_explicit_disk_confirmation"])
+        self.assertIn("--allow-internal", on["netinst_restore_command"])

@@ -155,6 +155,9 @@ MODES = {
          "action": "Download / Resume"}},
 }
 DEFAULT_MODE = "preinst"
+ALLOW_INTERNAL = {"label": "Autoriser une partition interne (--allow-internal)",
+ "desc": "⚠ Cible interne : la partition choisie sur le SSD interne sera effacée. Vérifiez son identifiant diskXsY et son nom ; Sequoia ne doit pas être la cible. Confirmation EFFACER diskXsY toujours requise.",
+ "flag": "--allow-internal", "confirmation": "EFFACER diskXsY"}
 DUAL_BOOT = {"label": "Double boot picker : OCLP Classic / PTech",
  "desc": "Premier picker OpenCore, puis choix OCLP Classic (Sequoia) ou PTech Golden Gate, chacun son OpenCore séparé. Sauvegarde EFI et rollback avant toute écriture, confirmation explicite du volume ESP."}
 
@@ -162,12 +165,13 @@ def mode_info(mode, lang="fr"):
     mode = mode if mode in MODES else DEFAULT_MODE
     return {"mode": mode, **MODES[mode].get(lang, MODES[mode]["fr"])}
 
-def mode_command(mode, golden_dir=GOLDEN_DIR):
+def mode_command(mode, golden_dir=GOLDEN_DIR, allow_internal=False):
     """Commande du parcours choisi; aucune n'efface de disque."""
     if mode == "netinst":
-        return ["python3", str(golden_dir / "netinst.py"), "make-key",
+        cmd = ["python3", str(golden_dir / "netinst.py"), "make-key",
                 "--key-dest", "<clé USB>", "--efi-dir", "<EFI OpenCore>",
                 "--recovery-dir", "<BaseSystem Tahoe>"]
+        return cmd + (["--allow-internal"] if allow_internal else [])
     return ["bash", str(golden_dir / "reprendre.command")]
 
 
@@ -223,7 +227,8 @@ def _overlay_plan(mode):
     return overlay_plan(mode, paths=[CACHE_DIR] if "CACHE_DIR" in globals() else [])
 
 def build_plan(model: str | None, lang: str = "fr",
-               golden_dir: Path = GOLDEN_DIR, mode: str = DEFAULT_MODE) -> dict:
+               golden_dir: Path = GOLDEN_DIR, mode: str = DEFAULT_MODE,
+               allow_internal: bool = False) -> dict:
     """Plan de configuration affiché à l'utilisateur (aucune action)."""
     texts = TEXTS.get(lang, TEXTS["fr"])
     decision = decide_target(model, golden_dir)
@@ -237,9 +242,9 @@ def build_plan(model: str | None, lang: str = "fr",
         "mode_label": mode_info(mode, lang)["label"],
         "mode_desc": mode_info(mode, lang)["desc"],
         "mode_action": mode_info(mode, lang)["action"],
-        "mode_command": mode_command(mode, golden_dir),
+        "mode_command": mode_command(mode, golden_dir, allow_internal),
         "modes": [mode_info(m, lang) for m in MODES],
-        "warnings": list(texts["warnings"]),
+        "warnings": list(texts["warnings"]) + ([ALLOW_INTERNAL["desc"]] if allow_internal else []),
         "decision": decision,
         "status_text": status_text,
         "apple_pieces": [p.get("id") for p in load_apple_pieces(golden_dir)],
@@ -248,6 +253,8 @@ def build_plan(model: str | None, lang: str = "fr",
         # explicite de l'identifiant du disque, hors de cette fenêtre.
         "requires_explicit_disk_confirmation": True,
         "dual_boot": dict(DUAL_BOOT),
+        "allow_internal": {**ALLOW_INTERNAL, "enabled": bool(allow_internal)},
+        "netinst_restore_command": ["python3", str(golden_dir / "netinst.py"), "restore", "--target", "diskXsY"] + (["--allow-internal"] if allow_internal else []),
         "classic_installer": False,
         "installer_overlay": _overlay_plan(mode),
     }
@@ -713,6 +720,9 @@ class GoldenGateFrame:
         self.dual_boot_box = wx.CheckBox(self.frame, label=DUAL_BOOT["label"], pos=(20, y), size=(420, 24))
         self.dual_boot_box.Bind(wx.EVT_CHECKBOX, lambda _e: self._log(DUAL_BOOT["desc"]))
         y += 28
+        self.allow_internal_box = wx.CheckBox(self.frame, label=ALLOW_INTERNAL["label"], pos=(20, y), size=(420, 24))
+        self.allow_internal_box.Bind(wx.EVT_CHECKBOX, self.on_allow_internal)
+        y += 28
         self.download_btn = wx.Button(
             self.frame, label=mode_info(self.mode, self.lang)["action"],
             pos=(20, y), size=(205, 30))
@@ -757,6 +767,12 @@ class GoldenGateFrame:
         from .gui_installer_overlay import open_installer_overlay
         open_installer_overlay(self.frame, mode=getattr(self, "mode", DEFAULT_MODE), paths=[CACHE_DIR])
 
+    def on_allow_internal(self, _event):
+        enabled = self.allow_internal_box.IsChecked()
+        self._log(ALLOW_INTERNAL["desc"] if enabled else "Cible interne désactivée : restauration externe uniquement.")
+        if enabled:
+            wx.MessageBox(ALLOW_INTERNAL["desc"], self.texts["title"], wx.OK | wx.ICON_WARNING, self.frame)
+
     def on_mode(self, _event):
         self.mode = list(MODES)[self.mode_radio.GetSelection()]
         info = mode_info(self.mode, self.lang)
@@ -771,7 +787,7 @@ class GoldenGateFrame:
         if getattr(self, "mode", DEFAULT_MODE) == "netinst":
             # Branchement netinst.py make-key: explique, n'efface rien,
             # la clé/disque sont choisis explicitement par l'utilisateur.
-            cmd = " ".join(mode_command("netinst"))
+            cmd = " ".join(mode_command("netinst", allow_internal=self.allow_internal_box.IsChecked()))
             self._log("Netinst: préparez une clé 4 Go, puis : " + cmd)
             self._log("Ensuite bootez la clé et lancez golden/netinst.command "
                       "dans le recovery Tahoe. Restauration seulement "
