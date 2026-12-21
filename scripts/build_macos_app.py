@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Build OCLP-PTech.app like Dortania OCLP: PyInstaller + wxPython, Golden Gate included."""
-import os, shutil, subprocess, sys
+import os, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,6 +51,36 @@ def sign_and_verify(app, identity="-"):
         ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)])
 
 
+def smoke_launch(app, seconds=8):
+    """Fail if the app exits quickly or never reaches main().
+
+    Regression: the generated launcher only did
+    ``from oclp_r.application_entry import *`` and never called main(),
+    so the app exited silently with code 0 and no window, while CI
+    accepted that silent exit. A GUI app must still be alive
+    after a few seconds and must have printed the launcher marker.
+    """
+    if sys.platform != "darwin" or os.environ.get("PTECH_SMOKE_LAUNCH") == "0":
+        return
+    binary = Path(app) / "Contents/MacOS/OCLP-PTech"
+    with tempfile.TemporaryFile(mode="w+") as log:
+        proc = subprocess.Popen([str(binary)], stdout=log, stderr=subprocess.STDOUT)
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                log.seek(0)
+                raise RuntimeError(
+                    f"smoke launch failed: app exited early code={proc.returncode} "
+                    f"output={log.read()!r}")
+            time.sleep(0.25)
+        log.seek(0)
+        output = log.read()
+        proc.kill()
+        proc.wait(timeout=10)
+    assert "PTECH_MAIN_STARTED" in output, f"launcher marker missing: {output!r}"
+    print("smoke launch OK: alive after", seconds, "s, marker seen")
+
+
 def main():
     entry = next((ROOT / e for e in ENTRIES if (ROOT / e).exists()), None)
     if not entry:
@@ -77,7 +107,12 @@ def main():
             cmd += ["--add-data", f"{ROOT / f}:."]
     cmd += ["--target-arch", os.environ.get("PTECH_TARGET_ARCH", "x86_64")]
     launcher = ROOT / "scripts" / "ptech_launcher.py"
-    launcher.write_text("from oclp_r.application_entry import *\n")
+    launcher.write_text(
+        "import sys\n"
+        "print('PTECH_MAIN_STARTED', flush=True)\n"
+        "from oclp_r.application_entry import main\n"
+        "if __name__ == '__main__':\n"
+        "    sys.exit(main())\n")
     cmd.append(str(launcher))
     print("+", " ".join(cmd))
     subprocess.check_call(cmd, cwd=ROOT)
@@ -88,6 +123,7 @@ def main():
     # __MACOSX/._* files seals them, and their later disappearance at copy
     # time made the app unlaunchable on the test Mac.
     sign_and_verify(app)
+    smoke_launch(app)
     print(app)
 
 

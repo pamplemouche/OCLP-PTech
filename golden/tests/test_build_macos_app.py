@@ -127,10 +127,30 @@ class WorkflowTests(unittest.TestCase):
             combined.count("codesign --verify --deep --strict")
             + combined.count('"--verify", "--deep", "--strict"'), 1)
 
-        # Real launch smoke in the workflow, traceback = failure.
-        self.assertIn("smoke launch", wf)
-        self.assertIn("Traceback", wf)
-        self.assertIn("ModuleNotFound", wf)
+        # Real launch smoke: silent early exit 0 must fail, marker required.
+        self.assertIn("smoke launch", script)
+        self.assertIn("PTECH_MAIN_STARTED", script)
+        self.assertIn("exited early", script)
+        self.assertNotIn("clean headless exit 0", wf + script)
+        # Launcher must CALL main(), not just import the module.
+        self.assertIn("from oclp_r.application_entry import main", script)
+        self.assertIn("sys.exit(main())", script)
+        self.assertNotIn("application_entry import *", script.replace(
+            "``from oclp_r.application_entry import *``", ""))
+
+
+
+class SmokeLaunchTests(unittest.TestCase):
+    def test_early_silent_exit_zero_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            app = make_app(td)
+            class FakeProc:
+                returncode = 0
+                def poll(self): return 0
+            with mock.patch.object(build.sys, "platform", "darwin"), \
+                 mock.patch.object(build.subprocess, "Popen", return_value=FakeProc()):
+                with self.assertRaises(RuntimeError):
+                    build.smoke_launch(app, seconds=1)
 
 
 if __name__ == "__main__":
